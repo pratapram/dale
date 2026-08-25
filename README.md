@@ -151,6 +151,7 @@ compatibility details.
 - [Design](DESIGN.md) — architecture, scope, and design rationale
 - [Agent integration](docs/agent.md) — model setup, execution, observability, and usage
 - [Environment and security](docs/environment.md) — deployment boundaries and resource controls
+- [Authoring an operation](docs/authoring-operations.md) — how to extend the catalog, and the design rules the project learned the hard way
 - [Changelog](CHANGELOG.md) — release notes; **0.2.0 renames `primitive` → `operation` with no back-compat shims**
 
 ## License
