@@ -7,9 +7,11 @@ from __future__ import annotations
 
 from typing import Literal
 
+from pydantic import Field
+
 from dale.catalog import ConfirmableParams, OperationOutput, operation
 from dale.cost import CostEstimate, make_estimate
-from dale.errors import TypeMismatchError
+from dale.errors import InvalidParamsError, TypeMismatchError
 from dale.keys import make_key
 from dale.registry import DataRegistry
 
@@ -17,11 +19,34 @@ from dale.registry import DataRegistry
 class JoinLookupParams(ConfirmableParams):
     base_handle: str
     index_handle: str
-    on: list[str]
+    on: list[str] = Field(..., min_length=1)
     fields: list[str] | None = None
-    how: Literal["left", "inner"] = "left"
+    how: Literal["left", "inner", "semi", "anti"] = "left"
     name: str
     description: str
+
+
+# Modes that answer an *existence* question. They emit base records unchanged
+# and merge nothing, so they cannot fan out and `fields` is meaningless.
+_EXISTENCE_MODES = ("semi", "anti")
+
+# Distinguishes "key absent" from "key present, value is None". dict.get()'s
+# None sentinel cannot: reduce_by(value_field=...) stores the column verbatim,
+# so a null column yields index[key] = None, and a plain `is None` test reports
+# a matched key as unmatched. That is the silent-wrong-answer class this whole
+# change exists to remove, so it must not be reintroduced by the membership test.
+_MISSING = object()
+
+
+def _keeps_record(how: str, hit: bool) -> bool:
+    """For an existence mode, whether this base record belongs in the output.
+
+    `semi` keeps hits, `anti` keeps misses -- exact complements, so together
+    they partition the base list. Note this is *not* the complement of
+    `inner`: inner carries the matched fields across and fans out over a
+    group_by bucket, so it can emit several rows per base record.
+    """
+    return hit == (how == "semi")
 
 
 def _bucket_size(index_meta_value_shape: str | None, matched: object) -> int:
@@ -46,6 +71,44 @@ def _validate_join_handles(registry: DataRegistry, params: JoinLookupParams) -> 
             f"got {index_meta.type!r}",
             details={"handle": params.index_handle, "type": index_meta.type},
         )
+    if params.how in _EXISTENCE_MODES:
+        # semi/anti merge nothing, so there is no name to bind and no value to
+        # bind it to. Rejecting rather than ignoring: a caller who passed
+        # `fields` expected data to come across, and silently dropping it is
+        # how the collision bug in issue #32 stayed invisible.
+        if params.fields is not None:
+            raise InvalidParamsError(
+                f"join_lookup how={params.how!r} answers whether a match exists and "
+                f"copies no fields, so `fields` must be omitted (got {params.fields!r}). "
+                "Use how='left' or how='inner' to merge values across.",
+                details={"handle": params.index_handle, "how": params.how,
+                         "fields": params.fields},
+            )
+        # The value-index check below deliberately does not apply: semi/anti
+        # read only whether a key is present, never the value behind it, so a
+        # reduce_by(value_field=...) index is a perfectly good input with no
+        # `fields` at all. Without this early return the new modes would be
+        # rejected on exactly the index shape that motivated them.
+        return
+
+    overlap = sorted(set(params.fields or ()) & set(params.on))
+    if overlap:
+        # Binding a looked-up value onto a join key cannot carry information:
+        # on a match it rewrites the key with the value already matched on, and
+        # on a miss it leaves it untouched. Null-filling it instead (as the
+        # branch below does for other fields) would find the unmatched records
+        # but erase the identifier naming them. No useful behaviour exists, so
+        # this is rejected rather than repaired -- see issue #32.
+        raise InvalidParamsError(
+            f"join_lookup: `fields` may not name a join key (got {overlap!r}, which is "
+            f"also in `on`). Merging onto the field being matched on either rewrites it "
+            f"with the value already matched on or overwrites it with the index's value, "
+            f"and never records whether a match occurred. To test for a match use "
+            f"how='anti' (records with no match) or how='semi' (records with one); to "
+            f"merge a value across, bind it to a name not in `on`.",
+            details={"on": params.on, "fields": params.fields, "overlap": overlap},
+        )
+
     # A scalar-valued index (reduce_by with a value_field) has no fields to read off its
     # values, so the caller must say what to call the value it's merging in.
     # Checked here rather than mid-loop so the model learns before any work
@@ -75,8 +138,13 @@ def _estimate_join_rows(registry: DataRegistry, params: JoinLookupParams) -> int
     total = 0
     for record in base:
         key = make_key(record, params.on, handle=params.base_handle)
-        matched = index.get(key)
-        if matched is not None:
+        matched = index.get(key, _MISSING)
+        hit = matched is not _MISSING
+        if params.how in _EXISTENCE_MODES:
+            # At most one row per base record, never a bucket: these modes are
+            # the only ones whose output is bounded by the input.
+            total += 1 if _keeps_record(params.how, hit) else 0
+        elif hit:
             total += _bucket_size(index_meta.value_shape, matched)
         elif params.how == "left":
             total += 1
@@ -90,7 +158,11 @@ def join_cost_estimator(registry: DataRegistry, params: JoinLookupParams) -> Cos
     base_meta = registry.meta(params.base_handle)
     index_meta = registry.meta(params.index_handle)
     avg_bytes = None
-    if base_meta.avg_record_bytes is not None and index_meta.avg_record_bytes is not None:
+    if params.how in _EXISTENCE_MODES:
+        # Output records are the base records verbatim; adding the index record
+        # would over-estimate a merge these modes never perform.
+        avg_bytes = base_meta.avg_record_bytes
+    elif base_meta.avg_record_bytes is not None and index_meta.avg_record_bytes is not None:
         # Deliberate over-estimate: the true merged record is a subset of
         # base + matched fields, never their full sum.
         avg_bytes = base_meta.avg_record_bytes + index_meta.avg_record_bytes
@@ -103,17 +175,31 @@ def join_cost_estimator(registry: DataRegistry, params: JoinLookupParams) -> Cos
     JoinLookupParams,
     io_signature="list + dict → list",
     summary=(
-        'Merge a `list` against an `index_by`/`group_by`-built `dict`; real '
-        'fan-out risk, and a real cost estimator'
+        'Merge a `list` against an `index_by`/`group_by`-built `dict`, or ask '
+        'which base records do (`semi`) or do not (`anti`) have a match; real '
+        'fan-out risk on the merging modes, and a real cost estimator'
     ),
     cost_estimator=join_cost_estimator,
     creates_handle=True,
 )
 def join_lookup(registry: DataRegistry, params: JoinLookupParams) -> OperationOutput:
-    """Merge a list handle against a dict handle built by index_by/group_by,
-    matching on one or more fields. how="left" keeps unmatched base records
-    as-is; how="inner" drops them. May require confirm=True if the estimated
-    output size exceeds the registry's threshold (see join_cost_estimator)."""
+    """Merge a list handle against a dict handle, matching on one or more fields.
+
+      how="left"   every base record. Names given in `fields` are sourced from
+                   the index, so they read null wherever nothing was merged.
+                   With `fields` omitted, matched records gain the index
+                   record's fields and unmatched ones pass through unchanged.
+      how="inner"  only base records that matched.
+      how="semi"   base records that HAVE a match, unchanged.
+      how="anti"   base records that have NO match, unchanged.
+
+    semi/anti answer an existence question and copy nothing across, so `fields`
+    must be omitted; each base record yields at most one row, making them the
+    only modes that cannot fan out. Use how="anti" for "which records are
+    missing from the index" rather than merging a field and testing it for null.
+
+    May require confirm=True if the estimated output size exceeds the registry's
+    threshold (see join_cost_estimator)."""
     _validate_join_handles(registry, params)
     index_meta = registry.meta(params.index_handle)
 
@@ -123,11 +209,25 @@ def join_lookup(registry: DataRegistry, params: JoinLookupParams) -> OperationOu
     result = []
     for record in base:
         key = make_key(record, params.on, handle=params.base_handle)
-        matched = index.get(key)
+        matched = index.get(key, _MISSING)
+        hit = matched is not _MISSING
 
-        if matched is None:
-            if params.how == "left":
+        if params.how in _EXISTENCE_MODES:
+            if _keeps_record(params.how, hit):
                 result.append(dict(record))
+            continue
+
+        if not hit:
+            if params.how == "left":
+                unmatched = dict(record)
+                # Explicitly null the fields the caller asked for. Without this,
+                # a `fields` name the base record already carries keeps its old
+                # value on a miss, so `is_null` on it is silently never true --
+                # the second half of issue #32. Assignment, not setdefault: the
+                # stale value is exactly what has to be displaced.
+                for f in params.fields or ():
+                    unmatched[f] = None
+                result.append(unmatched)
             continue
 
         bucket = matched if index_meta.value_shape == "many" else [matched]
@@ -140,8 +240,12 @@ def join_lookup(registry: DataRegistry, params: JoinLookupParams) -> OperationOu
                     else [k for k in matched_record if k not in params.on]
                 )
                 for f in fields:
-                    if f in matched_record:
-                        merged[f] = matched_record[f]
+                    # .get, not `if f in`: a name the caller listed in `fields`
+                    # is sourced from the index, so it reads null when the
+                    # matched record lacks it -- the same as when nothing
+                    # matched at all. Without this, "matched but field absent"
+                    # keeps the stale base value and is_null under-reports.
+                    merged[f] = matched_record.get(f)
             else:
                 # Scalar-valued index: bind the value itself under the single
                 # name the caller supplied. _validate_join_handles has already
