@@ -23,7 +23,7 @@ from dale.errors import (
     TypeMismatchError,
 )
 from dale.operations.inspect import _DESCRIBE_MAX_BYTES, _PEEK_MAX_BYTES
-from dale.registry import DataRegistry
+from dale.registry import DataRegistry, RegistryLimits
 
 _fixture_counter = itertools.count(1)
 
@@ -835,7 +835,49 @@ def test_join_lookup_binds_scalar_index_value_to_named_field(registry):
         },
     )
     rows = registry.materialize(out.handle.name)
-    assert rows == [{"account_id": "A", "has_usage": 1}, {"account_id": "B"}]
+    # The unmatched record is null-filled for every name in `fields`, rather
+    # than passing through untouched. Changed deliberately (issue #32): when
+    # `fields` names a column the base record already carries, leaving the miss
+    # alone keeps the stale value, so `is_null` on it is silently never true
+    # and a left-join anti-join returns an empty set with status ok.
+    # Assignment, not setdefault -- displacing the stale value is the point.
+    assert rows == [
+        {"account_id": "A", "has_usage": 1},
+        {"account_id": "B", "has_usage": None},
+    ]
+
+
+def test_left_join_miss_nulls_a_field_the_base_record_already_had(registry):
+    """The case the null-fill exists for: `fields` names an existing column.
+
+    Before issue #32, the miss kept its original `plan`, so filtering the
+    result on `plan is_null` matched nothing and the anti-join silently
+    returned empty. The absent-field case worked by accident because
+    filter_where's is_null already matches a missing key; this one could not.
+    """
+    base = _load_records(
+        registry, [{"account_id": "A", "plan": "stale"}, {"account_id": "B", "plan": "stale"}]
+    )
+    index = _usage_marker_index(registry, ["A"])
+
+    out = call_operation(
+        registry,
+        "join_lookup",
+        {
+            "base_handle": base.name,
+            "index_handle": index.name,
+            "on": ["account_id"],
+            "fields": ["plan"],
+            "how": "left",
+            "name": "joined",
+            "description": "d",
+        },
+    )
+    rows = registry.materialize(out.handle.name)
+    assert rows == [
+        {"account_id": "A", "plan": 1},
+        {"account_id": "B", "plan": None},
+    ]
 
 
 @pytest.mark.parametrize("fields", [None, ["a", "b"]])
@@ -855,6 +897,874 @@ def test_join_lookup_scalar_index_needs_exactly_one_field(registry, fields):
 
     with pytest.raises(TypeMismatchError):
         call_operation(registry, "join_lookup", params)
+
+
+# --- join_lookup semi / anti (the existence modes) ------------------------
+#
+# semi/anti answer "does a match exist?" rather than merging anything: they
+# emit base records unchanged, copy no fields, and are the only two modes whose
+# output is bounded by the input. They exist because the question "which
+# accounts have no usage events?" previously had to be spelled as a left join
+# onto a sentinel field followed by an is_null filter -- a pipeline that
+# returned an empty list with status ok whenever the sentinel name collided
+# with a field the base record already carried (issue #32).
+
+_INDEX_SHAPES = ("index_by", "group_by", "reduce_by")
+
+
+def _existence_index(registry, shape, present_keys, name_suffix="ix"):
+    """The same key set built as each of the three dict shapes in turn.
+
+    semi/anti read only whether a key is present, never the value behind it,
+    so all three shapes must behave identically -- including the value-shaped
+    reduce_by index, which carries no fields to read at all and which the
+    `fields`-is-required check for value indexes would wrongly reject if it
+    ran before the existence-mode branch. group_by gets two source records per
+    key so its buckets are a genuine fan-out opportunity.
+    """
+    if shape == "reduce_by":
+        return _usage_marker_index(registry, present_keys, name_suffix=name_suffix)
+    per_key = 2 if shape == "group_by" else 1
+    events = _load_records(
+        registry,
+        [{"account_id": k, "seq": i} for k in present_keys for i in range(per_key)],
+    )
+    out = call_operation(
+        registry,
+        shape,
+        {
+            "handle": events.name,
+            "key_fields": ["account_id"],
+            "name": f"usage_{shape}_{name_suffix}",
+            "description": "accounts with usage",
+        },
+    )
+    return out.handle
+
+
+def _existence_join(registry, base_handle, index_handle, how, **extra):
+    out = call_operation(
+        registry,
+        "join_lookup",
+        {
+            "base_handle": base_handle,
+            "index_handle": index_handle,
+            "on": ["account_id"],
+            "how": how,
+            "name": _fixture_name(),
+            "description": "d",
+            **extra,
+        },
+    )
+    assert out.status == "ok"
+    return registry.materialize(out.handle.name)
+
+
+def test_join_lookup_semi_keeps_matched_records(registry):
+    base = _load_records(
+        registry,
+        [{"account_id": "A", "plan": "pro"}, {"account_id": "B", "plan": "free"}],
+    )
+    index = _existence_index(registry, "index_by", ["A"])
+    assert _existence_join(registry, base.name, index.name, "semi") == [
+        {"account_id": "A", "plan": "pro"}
+    ]
+
+
+def test_join_lookup_anti_keeps_unmatched_records(registry):
+    base = _load_records(
+        registry,
+        [{"account_id": "A", "plan": "pro"}, {"account_id": "B", "plan": "free"}],
+    )
+    index = _existence_index(registry, "index_by", ["A"])
+    assert _existence_join(registry, base.name, index.name, "anti") == [
+        {"account_id": "B", "plan": "free"}
+    ]
+
+
+@pytest.mark.parametrize("how", ["semi", "anti"])
+def test_existence_modes_emit_base_records_byte_identical(registry, how):
+    """Nothing added, nothing removed, nothing reordered.
+
+    Serialized rather than compared as dicts: `==` on dicts ignores key order,
+    so a mode that rebuilt records field-by-field could pass an equality
+    assertion while emitting a different document. Nested values are included
+    because a merging mode would have somewhere to write, and these must not.
+    """
+    records = [
+        {"account_id": "A", "plan": "pro", "meta": {"seats": 3, "tags": ["x", "y"]}},
+        {"account_id": "B", "plan": None, "meta": {"seats": 1, "tags": []}},
+    ]
+    base = _load_records(registry, records)
+    index = _existence_index(registry, "index_by", ["A"])
+
+    rows = _existence_join(registry, base.name, index.name, how)
+    expected = [records[0]] if how == "semi" else [records[1]]
+    assert json.dumps(rows) == json.dumps(expected)
+
+
+@pytest.mark.parametrize("shape", _INDEX_SHAPES)
+def test_existence_modes_accept_every_index_shape(registry, shape):
+    """The point of the feature, stated once per shape.
+
+    reduce_by(value_field=...) is the shape that motivated it: it holds bare
+    values, so join_lookup's merging modes demand exactly one name in `fields`
+    to bind the value to. semi/anti bind nothing, and must return the early
+    branch before that demand is made -- otherwise the modes are unusable on
+    the very index a "has any usage?" marker naturally produces.
+    """
+    base = _load_records(
+        registry, [{"account_id": k} for k in ("A", "B", "C")]
+    )
+    index = _existence_index(registry, shape, ["A", "C"])
+
+    assert _existence_join(registry, base.name, index.name, "semi") == [
+        {"account_id": "A"},
+        {"account_id": "C"},
+    ]
+    assert _existence_join(registry, base.name, index.name, "anti") == [
+        {"account_id": "B"}
+    ]
+
+
+@pytest.mark.parametrize("shape", _INDEX_SHAPES)
+def test_semi_and_anti_partition_the_base_list(registry, shape):
+    """Exact complements: every base record lands in exactly one of the two.
+
+    Asserted as a set-algebra property rather than by listing expected rows,
+    because the guarantee is what makes anti trustworthy as "the rest" -- a
+    record that fell out of both (or into both) would be a silently wrong
+    answer to "which accounts have no usage?" no matter which side you asked.
+    """
+    keys = ["A", "B", "C", "D", "E"]
+    base = _load_records(registry, [{"account_id": k, "n": i} for i, k in enumerate(keys)])
+    index = _existence_index(registry, shape, ["B", "D"])
+
+    kept = _existence_join(registry, base.name, index.name, "semi")
+    dropped = _existence_join(registry, base.name, index.name, "anti")
+
+    assert kept and dropped  # the fixture exercises both sides
+    assert {r["n"] for r in kept} & {r["n"] for r in dropped} == set()  # no overlap
+    assert sorted(r["n"] for r in kept + dropped) == list(range(len(keys)))  # nothing lost
+    assert [r["n"] for r in kept] == sorted(r["n"] for r in kept)  # base order preserved
+    assert [r["n"] for r in dropped] == sorted(r["n"] for r in dropped)
+
+
+@pytest.mark.parametrize("how", ["semi", "anti"])
+def test_existence_modes_never_fan_out_over_a_group_by_bucket(registry, how):
+    """One key holding five records still yields at most one row per base record.
+
+    inner/left fan out over a group_by bucket by design; semi/anti must not,
+    which is what lets them be declared bounded by the input. A `for matched
+    in bucket` loop reached by either mode would show up here as five rows.
+    """
+    base = _load_records(registry, [{"account_id": "A"}, {"account_id": "Z"}])
+    events = _load_records(
+        registry, [{"account_id": "A", "seq": i} for i in range(5)]
+    )
+    grouped = call_operation(
+        registry,
+        "group_by",
+        {
+            "handle": events.name,
+            "key_fields": ["account_id"],
+            "name": "events_by_account",
+            "description": "d",
+        },
+    ).handle
+    assert len(registry.materialize(grouped.name)["A"]) == 5
+
+    rows = _existence_join(registry, base.name, grouped.name, how)
+    assert rows == ([{"account_id": "A"}] if how == "semi" else [{"account_id": "Z"}])
+
+
+@pytest.mark.parametrize("how, expected_rows", [("semi", 6), ("anti", 4)])
+def test_existence_mode_cost_estimate_is_the_exact_row_count(how, expected_rows):
+    """Same claim the fan-out estimator makes, on the bounded modes.
+
+    The estimator runs before execution (dispatch.py), so its count is read off
+    the gate rather than the result -- then the same call is re-run with
+    confirm=True and the realized handle size must equal what was promised.
+    """
+    reg = DataRegistry(limits=RegistryLimits(max_result_rows=3))
+    base = _load_records(reg, [{"account_id": f"acct{i}"} for i in range(10)])
+    events = _load_records(
+        reg,
+        [{"account_id": f"acct{i}", "seq": s} for i in range(6) for s in range(4)],
+    )
+    grouped = call_operation(
+        reg,
+        "group_by",
+        {"handle": events.name, "key_fields": ["account_id"], "name": "g", "description": "d"},
+    ).handle
+
+    params = {
+        "base_handle": base.name,
+        "index_handle": grouped.name,
+        "on": ["account_id"],
+        "how": how,
+        "name": "answered",
+        "description": "d",
+    }
+    handles_before = reg.handle_count()
+    gated = call_operation(reg, "join_lookup", params)
+
+    assert gated.status == "cost_gate_exceeded"
+    assert gated.estimate.estimated_rows == expected_rows  # exact, not an upper bound
+    assert gated.estimate.exceeds_threshold is True
+    assert reg.handle_count() == handles_before  # nothing created while gated
+
+    confirmed = call_operation(reg, "join_lookup", {**params, "confirm": True})
+    assert confirmed.status == "ok"
+    assert confirmed.handle.size == expected_rows
+
+
+@pytest.mark.parametrize("how", ["semi", "anti"])
+def test_existence_modes_clear_a_gate_that_inner_fan_out_trips(how):
+    """The practical consequence of being bounded by the input: the same base
+    and the same index, where inner would multiply 10 records into 40 and need
+    a confirm, run through untouched under semi/anti."""
+    reg = DataRegistry(limits=RegistryLimits(max_result_rows=10))
+    base = _load_records(reg, [{"account_id": f"acct{i}"} for i in range(10)])
+    events = _load_records(
+        reg,
+        [{"account_id": f"acct{i}", "seq": s} for i in range(10) for s in range(4)],
+    )
+    grouped = call_operation(
+        reg,
+        "group_by",
+        {"handle": events.name, "key_fields": ["account_id"], "name": "g", "description": "d"},
+    ).handle
+    common = {
+        "base_handle": base.name,
+        "index_handle": grouped.name,
+        "on": ["account_id"],
+        "description": "d",
+    }
+
+    fanned = call_operation(reg, "join_lookup", {**common, "how": "inner", "name": "i"})
+    assert fanned.status == "cost_gate_exceeded"
+    assert fanned.estimate.estimated_rows == 40
+
+    bounded = call_operation(reg, "join_lookup", {**common, "how": how, "name": "b"})
+    assert bounded.status == "ok"
+    assert bounded.handle.size == (10 if how == "semi" else 0)
+
+
+@pytest.mark.parametrize("how", ["semi", "anti"])
+@pytest.mark.parametrize("shape", _INDEX_SHAPES)
+def test_existence_modes_reject_fields(registry, shape, how):
+    """Rejected rather than ignored: a caller who passed `fields` expected data
+    to come across, and silently dropping it is how the collision bug in issue
+    #32 stayed invisible."""
+    base = _load_records(registry, [{"account_id": "A"}])
+    index = _existence_index(registry, shape, ["A"])
+
+    with pytest.raises(InvalidParamsError) as exc:
+        call_operation(
+            registry,
+            "join_lookup",
+            {
+                "base_handle": base.name,
+                "index_handle": index.name,
+                "on": ["account_id"],
+                "how": how,
+                "fields": ["has_usage"],
+                "name": "joined",
+                "description": "d",
+            },
+        )
+    assert "fields" in str(exc.value)
+
+
+@pytest.mark.parametrize("how", ["left", "inner"])
+def test_fields_may_not_name_a_join_key(registry, how):
+    """Binding a looked-up value onto the field being matched on carries no
+    information -- on a hit it rewrites the key with the value already matched,
+    on a miss it null-fills the identifier naming the record. The error names
+    the overlap and points at semi/anti, which is what the caller wanted."""
+    base = _load_records(registry, [{"account_id": "A", "region": "west"}])
+    index = _existence_index(registry, "index_by", ["A"])
+
+    with pytest.raises(InvalidParamsError) as exc:
+        call_operation(
+            registry,
+            "join_lookup",
+            {
+                "base_handle": base.name,
+                "index_handle": index.name,
+                "on": ["account_id"],
+                "how": how,
+                "fields": ["account_id"],
+                "name": "joined",
+                "description": "d",
+            },
+        )
+    assert "account_id" in str(exc.value)
+
+
+def test_fields_overlapping_on_is_rejected_even_alongside_valid_names(registry):
+    """A partial overlap is still an overlap: `seq` would merge fine, but the
+    call is rejected as a whole rather than half-honoured."""
+    base = _load_records(registry, [{"account_id": "A"}])
+    index = _existence_index(registry, "index_by", ["A"])
+
+    with pytest.raises(InvalidParamsError) as exc:
+        call_operation(
+            registry,
+            "join_lookup",
+            {
+                "base_handle": base.name,
+                "index_handle": index.name,
+                "on": ["account_id"],
+                "how": "left",
+                "fields": ["seq", "account_id"],
+                "name": "joined",
+                "description": "d",
+            },
+        )
+    assert "account_id" in str(exc.value)
+
+
+def test_left_join_miss_null_fills_every_requested_field(registry):
+    """Every name in `fields`, not just the ones the record was missing.
+
+    `tier` is already on the base record and `label` is not; after a miss both
+    must read as null, so a single `is_null` filter finds the unmatched record
+    whichever name the caller happens to test.
+    """
+    base = _load_records(
+        registry,
+        [
+            {"account_id": "A", "tier": "stale"},
+            {"account_id": "B", "tier": "stale"},
+        ],
+    )
+    catalog = _load_records(
+        registry, [{"account_id": "A", "tier": "gold", "label": "Acme"}]
+    )
+    index = call_operation(
+        registry,
+        "index_by",
+        {
+            "handle": catalog.name,
+            "key_fields": ["account_id"],
+            "name": "catalog_ix",
+            "description": "d",
+        },
+    ).handle
+
+    rows = _existence_join(
+        registry, base.name, index.name, "left", fields=["tier", "label"]
+    )
+    assert rows == [
+        {"account_id": "A", "tier": "gold", "label": "Acme"},
+        {"account_id": "B", "tier": None, "label": None},
+    ]
+
+
+def test_existence_modes_match_on_composite_keys(registry):
+    base = _load_records(
+        registry,
+        [
+            {"region": "west", "sku": "A"},
+            {"region": "west", "sku": "B"},
+            {"region": "east", "sku": "A"},
+        ],
+    )
+    stocked = _load_records(
+        registry,
+        [{"region": "west", "sku": "A", "qty": 3}, {"region": "east", "sku": "B", "qty": 1}],
+    )
+    index = call_operation(
+        registry,
+        "index_by",
+        {
+            "handle": stocked.name,
+            "key_fields": ["region", "sku"],
+            "name": "stock_ix",
+            "description": "d",
+        },
+    ).handle
+    assert index.key_arity == 2
+
+    common = {
+        "base_handle": base.name,
+        "index_handle": index.name,
+        "on": ["region", "sku"],
+        "description": "d",
+    }
+    semi = call_operation(registry, "join_lookup", {**common, "how": "semi", "name": "s"})
+    anti = call_operation(registry, "join_lookup", {**common, "how": "anti", "name": "a"})
+
+    # ("east", "A") is a miss even though both of its components appear in the
+    # index under other pairings -- the whole tuple is the key.
+    assert registry.materialize(semi.handle.name) == [{"region": "west", "sku": "A"}]
+    assert registry.materialize(anti.handle.name) == [
+        {"region": "west", "sku": "B"},
+        {"region": "east", "sku": "A"},
+    ]
+
+
+@pytest.mark.parametrize("how", ["semi", "anti"])
+def test_existence_modes_on_an_empty_base_list(registry, how):
+    base = _load_records(registry, [])
+    index = _existence_index(registry, "index_by", ["A"])
+    assert _existence_join(registry, base.name, index.name, how) == []
+
+
+@pytest.mark.parametrize("how, expected", [("semi", []), ("anti", [{"account_id": "A"}])])
+def test_existence_modes_against_an_empty_index(registry, how, expected):
+    """An index built from zero events has no element_type to inspect at all,
+    which is exactly the state "no account has any usage yet" produces."""
+    base = _load_records(registry, [{"account_id": "A"}])
+    index = _existence_index(registry, "index_by", [])
+    assert index.size == 0
+    assert _existence_join(registry, base.name, index.name, how) == expected
+
+
+@pytest.mark.parametrize("shape", _INDEX_SHAPES)
+def test_existence_modes_when_nothing_matches_and_when_everything_does(registry, shape):
+    records = [{"account_id": "A"}, {"account_id": "B"}]
+    base = _load_records(registry, records)
+    all_present = _existence_index(registry, shape, ["A", "B"], name_suffix="all")
+    none_present = _existence_index(registry, shape, ["X", "Y"], name_suffix="none")
+
+    assert _existence_join(registry, base.name, all_present.name, "semi") == records
+    assert _existence_join(registry, base.name, all_present.name, "anti") == []
+    assert _existence_join(registry, base.name, none_present.name, "semi") == []
+    assert _existence_join(registry, base.name, none_present.name, "anti") == records
+
+
+def test_anti_join_finds_active_accounts_with_zero_usage_events(registry):
+    """The end-to-end question the modes were added for, run as a real pipeline:
+    filter to active accounts, index the events, ask which accounts are not in
+    that index."""
+    accounts = _load_records(
+        registry,
+        [
+            {"account_id": "A", "status": "active"},
+            {"account_id": "B", "status": "active"},
+            {"account_id": "C", "status": "churned"},
+            {"account_id": "D", "status": "active"},
+        ],
+    )
+    events = _load_records(
+        registry,
+        [
+            {"account_id": "A", "event": "login"},
+            {"account_id": "A", "event": "export"},
+            {"account_id": "C", "event": "login"},
+        ],
+    )
+    active = call_operation(
+        registry,
+        "filter_where",
+        {
+            "handle": accounts.name,
+            "predicate": {"field": "status", "op": "==", "value": "active"},
+            "name": "active_accounts",
+            "description": "d",
+        },
+    ).handle
+    by_account = call_operation(
+        registry,
+        "group_by",
+        {
+            "handle": events.name,
+            "key_fields": ["account_id"],
+            "name": "events_by_acct",
+            "description": "d",
+        },
+    ).handle
+
+    out = call_operation(
+        registry,
+        "join_lookup",
+        {
+            "base_handle": active.name,
+            "index_handle": by_account.name,
+            "on": ["account_id"],
+            "how": "anti",
+            "name": "silent_accounts",
+            "description": "active accounts with no usage events",
+        },
+    )
+    # B and D are active with no events; A is active but busy, C has an event
+    # but is churned and was filtered out upstream.
+    assert registry.materialize(out.handle.name) == [
+        {"account_id": "B", "status": "active"},
+        {"account_id": "D", "status": "active"},
+    ]
+
+
+def test_sentinel_left_join_anti_pattern_is_rejected_and_anti_answers_it(registry):
+    """Regression for issue #32, both halves.
+
+    The old spelling was reduce_by(value_field='account_id') ->
+    join_lookup(on=['account_id'], fields=['account_id'], how='left') ->
+    filter_where(account_id is_null). Every step reported ok and the answer was
+    an empty list: the merged name *was* the join key, so the miss kept its
+    original account_id and is_null matched nothing. It is now rejected before
+    it runs, and the question has a mode of its own that answers it correctly.
+    """
+    accounts = _load_records(
+        registry, [{"account_id": k} for k in ("A", "B", "C")]
+    )
+    marker = _usage_marker_index(registry, ["A"], name_suffix="sentinel")
+
+    broken = {
+        "base_handle": accounts.name,
+        "index_handle": marker.name,
+        "on": ["account_id"],
+        "fields": ["account_id"],
+        "how": "left",
+        "name": "marked",
+        "description": "d",
+    }
+    handles_before = registry.handle_count()
+    with pytest.raises(InvalidParamsError) as exc:
+        call_operation(registry, "join_lookup", broken)
+    # The message has to name the way out, not just the refusal.
+    assert "anti" in str(exc.value)
+    assert registry.handle_count() == handles_before
+
+    out = call_operation(
+        registry,
+        "join_lookup",
+        {
+            "base_handle": accounts.name,
+            "index_handle": marker.name,
+            "on": ["account_id"],
+            "how": "anti",
+            "name": "no_usage",
+            "description": "d",
+        },
+    )
+    assert out.status == "ok"
+    assert registry.materialize(out.handle.name) == [
+        {"account_id": "B"},
+        {"account_id": "C"},
+    ]
+
+
+# --- join_lookup: "absent" vs "present and null", and the other three -----
+#     defects the semi/anti review turned up
+#
+# Every test below fails if its fix is reverted. They share one theme: each
+# defect produced a *plausible* answer rather than an error, so none of them
+# would have been noticed by a caller reading the output.
+
+
+def _null_valued_index(registry, rows, name_suffix="last_seen"):
+    """A reduce_by(value_field=...) index over a column that is NULL for some keys.
+
+    This is the only index shape that can hold `None` as a value -- index_by and
+    group_by store records and lists of records -- and it is entirely ordinary:
+    "the most recent event timestamp per account" is null for an account whose
+    event carries no timestamp. The key is *present*; the value behind it is
+    null. `dict.get(key)` cannot tell that apart from an absent key, which is
+    the bug this whole group of tests exists to pin.
+    """
+    events = _load_records(
+        registry, [{"account_id": k, "last_seen": v} for k, v in rows]
+    )
+    out = call_operation(
+        registry,
+        "reduce_by",
+        {
+            "handle": events.name,
+            "key_fields": ["account_id"],
+            "value_field": "last_seen",
+            "order_by": [{"field": "last_seen", "order": "desc"}],
+            "name": f"last_seen_{name_suffix}",
+            "description": "most recent event timestamp per account",
+        },
+    )
+    # The fixture is worthless unless the null key really is *in* the index --
+    # assert the shape rather than trusting reduce_by to have kept B.
+    assert registry.materialize(out.handle.name) == {"A": "2026-01-01", "B": None}
+    return out.handle
+
+
+@pytest.mark.parametrize(
+    "how, expected",
+    [
+        ("semi", [{"account_id": "A"}, {"account_id": "B"}]),
+        ("anti", [{"account_id": "C"}]),
+    ],
+)
+def test_existence_modes_treat_a_null_index_value_as_a_match(registry, how, expected):
+    """Regression: "key absent" and "key present, value is None" are not the
+    same answer to "does a match exist?".
+
+    The membership test was `index.get(key)` followed by `is None`, which reads
+    a null *value* as an absent *key*. B has an event -- its `last_seen` is
+    simply unknown -- and was reported as having none: anti returned [B, C] and
+    semi dropped B. Both answers looked entirely reasonable, which is why this
+    needs a test rather than a reader. The fix is a module-level `_MISSING`
+    sentinel passed to `.get`; reverting it to `.get(key)`/`is None` fails here.
+    """
+    base = _load_records(registry, [{"account_id": k} for k in ("A", "B", "C")])
+    index = _null_valued_index(registry, [("A", "2026-01-01"), ("B", None)])
+
+    assert _existence_join(registry, base.name, index.name, how) == expected
+
+
+def test_inner_join_keeps_a_base_record_whose_index_value_is_null(registry):
+    """The same absent-vs-null defect on a merging mode: `inner` means "base
+    records that matched", and B matched.
+
+    Under the old `is None` membership test B fell into the not-matched branch
+    and `inner` dropped it silently -- a row missing from a result set nobody
+    can see is the least detectable wrong answer in the operation set. The
+    merged column reads null either way; membership is what changed.
+    """
+    base = _load_records(registry, [{"account_id": k} for k in ("A", "B", "C")])
+    index = _null_valued_index(registry, [("A", "2026-01-01"), ("B", None)])
+
+    rows = _existence_join(
+        registry, base.name, index.name, "inner", fields=["last_seen"]
+    )
+    assert rows == [
+        {"account_id": "A", "last_seen": "2026-01-01"},
+        {"account_id": "B", "last_seen": None},
+    ]
+
+
+def test_left_join_treats_a_null_index_value_as_a_match_not_a_miss(registry):
+    """`left` carried the same defect; proving it needs an index whose values
+    are not uniformly null.
+
+    A left join's *merged output* cannot show the difference: binding a null
+    value and null-filling a miss both write `None` into the same column, so
+    row counts and contents agree either way. Where the two branches visibly
+    diverge is an index holding some records and some nulls -- element_type
+    infers "unknown", so `fields` may be omitted. On a genuine match the null
+    value has no name to bind to and join_lookup says so, naming the key; under
+    the old membership test B was mistaken for a miss and passed through as
+    though the index simply had nothing for it. Loud and typed beats plausible
+    and wrong.
+    """
+    base = _load_records(registry, [{"account_id": k} for k in ("A", "B", "C")])
+    events = _load_records(
+        registry,
+        [
+            {"account_id": "A", "payload": {"tier": "gold"}},
+            {"account_id": "B", "payload": None},
+        ],
+    )
+    mixed = call_operation(
+        registry,
+        "reduce_by",
+        {
+            "handle": events.name,
+            "key_fields": ["account_id"],
+            "value_field": "payload",
+            "order_by": [{"field": "account_id"}],
+            "name": "payload_ix",
+            "description": "d",
+        },
+    ).handle
+    assert registry.materialize(mixed.name) == {"A": {"tier": "gold"}, "B": None}
+    assert mixed.element_type is None  # mixed sample -> "unknown", so `fields` is optional
+
+    with pytest.raises(TypeMismatchError) as exc:
+        call_operation(
+            registry,
+            "join_lookup",
+            {
+                "base_handle": base.name,
+                "index_handle": mixed.name,
+                "on": ["account_id"],
+                "how": "left",
+                "name": "joined",
+                "description": "d",
+            },
+        )
+    assert "B" in str(exc.value)  # the key that matched, not one that didn't
+
+
+@pytest.mark.parametrize(
+    "how, extra, expected_rows",
+    [
+        ("semi", {}, 2),
+        ("anti", {}, 1),
+        ("left", {"fields": ["last_seen"]}, 3),
+        ("inner", {"fields": ["last_seen"]}, 2),
+    ],
+)
+def test_null_index_value_estimate_agrees_with_the_realized_row_count(
+    how, extra, expected_rows
+):
+    """The estimator walks the base list in its own loop, separate from the one
+    that builds the output, so it holds its own copy of the membership test.
+
+    Fixing only the body would leave the gate promising a different row count
+    than the operation delivers -- and the gate is what the caller is asked to
+    confirm. Asserted against the realized handle size rather than a constant,
+    so the two loops are pinned to each other and not merely to this fixture.
+    """
+    reg = DataRegistry(limits=RegistryLimits(max_result_rows=0))
+    base = _load_records(reg, [{"account_id": k} for k in ("A", "B", "C")])
+    index = _null_valued_index(reg, [("A", "2026-01-01"), ("B", None)])
+    params = {
+        "base_handle": base.name,
+        "index_handle": index.name,
+        "on": ["account_id"],
+        "how": how,
+        "name": "answered",
+        "description": "d",
+        **extra,
+    }
+
+    gated = call_operation(reg, "join_lookup", params)
+    assert gated.status == "cost_gate_exceeded"
+    assert gated.estimate.estimated_rows == expected_rows
+
+    confirmed = call_operation(reg, "join_lookup", {**params, "confirm": True})
+    assert confirmed.status == "ok"
+    assert confirmed.handle.size == gated.estimate.estimated_rows
+
+
+@pytest.mark.parametrize("how", ["left", "inner"])
+def test_match_null_fills_a_requested_field_the_matched_record_lacks(registry, how):
+    """Null-fill symmetry: a name in `fields` is sourced from the index, so it
+    reads null whenever the index has no value for it -- on a miss *and* on a
+    match whose record simply lacks the field.
+
+    The match path used `if f in matched_record`, so an absent field left the
+    base record's own stale `region` in place while a miss nulled it. The result
+    was a column where `is_null` under-reports: the caller asks "which records
+    have no region from the catalog?" and the stale value answers for them.
+    `inner` is the sharp case -- only matched records survive it, so the row
+    below is unambiguously the matched one.
+    """
+    base = _load_records(
+        registry,
+        [{"account_id": "A", "region": "eu"}, {"account_id": "B", "region": "us"}],
+    )
+    catalog = _load_records(registry, [{"account_id": "A", "tier": "gold"}])
+    index = call_operation(
+        registry,
+        "index_by",
+        {
+            "handle": catalog.name,
+            "key_fields": ["account_id"],
+            "name": "catalog_no_region",
+            "description": "catalog records that carry no region at all",
+        },
+    ).handle
+
+    out = call_operation(
+        registry,
+        "join_lookup",
+        {
+            "base_handle": base.name,
+            "index_handle": index.name,
+            "on": ["account_id"],
+            "fields": ["region"],
+            "how": how,
+            "name": "joined",
+            "description": "d",
+        },
+    )
+    expected = [{"account_id": "A", "region": None}]
+    if how == "left":
+        expected.append({"account_id": "B", "region": None})
+    assert registry.materialize(out.handle.name) == expected
+
+    # The consequence the null-fill exists for: the downstream is_null filter
+    # finds the matched record too, instead of it hiding behind "eu".
+    filtered = call_operation(
+        registry,
+        "filter_where",
+        {
+            "handle": out.handle.name,
+            "predicate": {"field": "region", "op": "is_null"},
+            "name": "no_region",
+            "description": "d",
+        },
+    )
+    assert registry.materialize(filtered.handle.name) == expected
+
+
+@pytest.mark.parametrize("how", ["semi", "anti"])
+def test_existence_mode_byte_estimate_excludes_the_index_record(how):
+    """semi/anti emit the base record verbatim, so the index record's bytes are
+    not part of the output and must not be part of the estimate.
+
+    The estimator added base + index bytes for every mode. On a fat index that
+    over-states an existence join's output by an order of magnitude, and bytes
+    are half of what the cost gate is asked about. Compared against `inner` on
+    the identical pair of handles, which *does* merge the index record across
+    and so legitimately pays for both sides.
+    """
+    reg = DataRegistry(limits=RegistryLimits(max_result_rows=1))
+    base = _load_records(reg, [{"account_id": k} for k in ("A", "B", "C", "D")])
+    catalog = _load_records(
+        reg, [{"account_id": k, "blob": "x" * 500} for k in ("A", "B")]
+    )
+    index = call_operation(
+        reg,
+        "index_by",
+        {
+            "handle": catalog.name,
+            "key_fields": ["account_id"],
+            "name": "fat_ix",
+            "description": "d",
+        },
+    ).handle
+    base_bytes = reg.meta(base.name).avg_record_bytes
+    index_bytes = index.avg_record_bytes
+    assert index_bytes > 10 * base_bytes  # the fixture can actually show inflation
+
+    common = {
+        "base_handle": base.name,
+        "index_handle": index.name,
+        "on": ["account_id"],
+        "description": "d",
+    }
+    existence = call_operation(reg, "join_lookup", {**common, "how": how, "name": "e"})
+    merging = call_operation(reg, "join_lookup", {**common, "how": "inner", "name": "i"})
+
+    assert existence.status == merging.status == "cost_gate_exceeded"
+    assert existence.estimate.estimated_rows == merging.estimate.estimated_rows == 2
+    assert existence.estimate.estimated_bytes == 2 * base_bytes
+    assert merging.estimate.estimated_bytes == 2 * (base_bytes + index_bytes)
+
+
+@pytest.mark.parametrize("how", ["left", "inner", "semi", "anti"])
+def test_join_lookup_rejects_an_empty_on_list(registry, how):
+    """`on=[]` is rejected rather than run, in every mode.
+
+    make_key over no fields returns the same empty tuple for every record, which
+    matches nothing in any index -- so `how="anti"` confidently returned the
+    entire base list, the single most convincing wrong answer this operation can
+    produce ("none of your accounts have any usage"). semi returned nothing,
+    inner returned nothing, and left returned every record null-filled. A
+    `min_length=1` on the field turns all four into a schema error before
+    anything executes.
+    """
+    base = _load_records(registry, [{"account_id": k} for k in ("A", "B")])
+    index = _existence_index(registry, "index_by", ["A"])
+    handles_before = registry.handle_count()
+
+    with pytest.raises(InvalidParamsError) as exc:
+        call_operation(
+            registry,
+            "join_lookup",
+            {
+                "base_handle": base.name,
+                "index_handle": index.name,
+                "on": [],
+                "how": how,
+                "name": "joined",
+                "description": "d",
+            },
+        )
+    assert "on" in str(exc.value)
+    assert registry.handle_count() == handles_before
 
 
 # --- producer x consumer conformance -------------------------------------
