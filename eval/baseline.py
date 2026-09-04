@@ -71,8 +71,14 @@ Deliberate design decisions, each of which could be made dishonestly:
    in a structured output type instead, compared against ground truth that
    neither arm owns.
 
-5. **The baseline gets a short, neutral system prompt — but only when it is
-   actually run.** For counting it gets none, which is the generous choice:
+5. **The baseline is counted under two conditions, and both are reported.**
+   The *count* condition measures `user_text` alone. The *run* condition
+   measures what `--run` actually posts. They are different numbers, and a
+   table that mixes them is wrong — which has already happened once, so the
+   difference is now measured by `count_arms` rather than left to be
+   rediscovered.
+
+   The count condition gets no system prompt, which is the generous choice:
    DALE's ~3.1k-character engineered system prompt is charged to DALE in full,
    and adding framing to the baseline would inflate the arm this module is
    supposed to measure fairly. For `--run`, though, "no system prompt at all"
@@ -80,8 +86,34 @@ Deliberate design decisions, each of which could be made dishonestly:
    would be the only arm answering with no role at all, and a correctness gap
    caused by that would say nothing about either architecture.
    `_BASELINE_SYSTEM_PROMPT` is therefore deliberately bland and carries no
-   task-specific hints; it costs ~20 tokens, inside the noise of any number
-   this module reports.
+   task-specific hints.
+
+   **The run envelope is not the system prompt.** For an `id_set` use case
+   against claude-sonnet-5 it is 628 tokens, of which the system prompt is 38:
+
+       38   _BASELINE_SYSTEM_PROMPT
+      470   the `final_result` output tool schema
+      120   tool_choice={"type": "any"} — forcing the model to emit that tool
+      ---
+      628
+
+   It is constant across dataset sizes — which is why the gap read as a fixed
+   system prompt — but **not constant across use cases**: only the system
+   prompt and `tool_choice` are shared, and the output tool schema is whatever
+   `OUTPUT_TYPES[kind]` produces. uc1 is `ordered_pairs`, whose nested
+   `IdValue` model makes its envelope **726**, not 628. A caption that states
+   one figure for a table spanning several use cases is therefore wrong for
+   some of its own rows; `ArmCounts.run_envelope_tokens` reports the measured
+   value per row for exactly that reason.
+
+   Two of those three are invisible in this module's own source: pydantic-ai
+   synthesizes the output tool from `output_type` and sets `tool_choice`
+   itself. This is decision 2's lesson landing on the baseline's side of the
+   comparison — a hand-built model of the request undercounts it — so
+   `baseline_run_envelope` captures the payload off a real request instead of
+   rebuilding one. Rebuilding is not merely risky here, it is measurably
+   wrong: pydantic-ai's own tool description carries a `title` key that the
+   Anthropic client strips before sending, worth 13 tokens.
 
 6. **One model id, threaded through both arms, and reported.** Token counts are
    model-specific — a table mixing tokenizers is not a comparison — so
@@ -114,7 +146,9 @@ from typing import Any, Callable, Mapping, Sequence
 
 from pydantic import BaseModel, Field
 from pydantic_ai import Agent
+from pydantic_ai.models.anthropic import AnthropicModel
 from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.providers.anthropic import AnthropicProvider
 from pydantic_ai.usage import RunUsage
 
 import dale
@@ -133,9 +167,13 @@ _PREAMBLE = (
     "using only the data shown."
 )
 
-# Used only by --run, never counted — see decision 5 in the module docstring.
+# Sent only by --run, and counted only under the run condition — see decision 5.
 # Deliberately bland: no task hints, no analysis strategy, nothing that would
 # make this a prompt-engineering result instead of an architecture one.
+# It is 38 of the run condition's envelope; the rest is the output tool and
+# tool_choice, which pydantic-ai adds and this file never names. The total is
+# 628 for an id_set use case and 726 for uc1's ordered_pairs — per answer kind,
+# not global.
 _BASELINE_SYSTEM_PROMPT = (
     "You are a careful data analyst. Answer using only the data you are given, "
     "and report exactly what is asked for — nothing more."
@@ -282,6 +320,7 @@ class AnthropicTokenCounter:
         user_text: str,
         system: str | None = None,
         tools: Sequence[Mapping[str, Any]] | None = None,
+        tool_choice: Mapping[str, Any] | None = None,
     ) -> int:
         kwargs: dict[str, Any] = {
             "model": self.model,
@@ -291,6 +330,12 @@ class AnthropicTokenCounter:
             kwargs["system"] = system
         if tools:
             kwargs["tools"] = list(tools)
+        if tool_choice:
+            # Not free, and not obviously so: forcing tool use costs 120 tokens
+            # against claude-sonnet-5 — more than three times the baseline's
+            # system prompt. Omitting it here would under-count the run
+            # condition by exactly that much (see decision 5).
+            kwargs["tool_choice"] = dict(tool_choice)
         try:
             return self._client.messages.count_tokens(**kwargs).input_tokens
         except self._anthropic.BadRequestError as exc:
@@ -361,6 +406,7 @@ def measure_tokens(
     user_text: str,
     system: str | None = None,
     tools: Sequence[Mapping[str, Any]] | None = None,
+    tool_choice: Mapping[str, Any] | None = None,
     chunk_chars: int = _CHUNK_CHARS,
 ) -> ContextCount:
     """Count one request, falling back to a chunked sum when it doesn't fit.
@@ -372,10 +418,14 @@ def measure_tokens(
     Summing real counts of real chunks is a measurement, just not of one
     request — so it is returned flagged, never silently."""
     try:
-        return ContextCount(counter(user_text=user_text, system=system, tools=tools))
+        return ContextCount(
+            counter(user_text=user_text, system=system, tools=tools, tool_choice=tool_choice)
+        )
     except ContextWindowExceeded:
         pieces = _chunks(user_text, chunk_chars)
-        total = counter(user_text=pieces[0], system=system, tools=tools)
+        total = counter(
+            user_text=pieces[0], system=system, tools=tools, tool_choice=tool_choice
+        )
         for piece in pieces[1:]:
             total += counter(user_text=piece)
         return ContextCount(total, exact=False)
@@ -457,6 +507,90 @@ def tool_schemas(registry: dale.DataRegistry) -> list[dict[str, Any]]:
     return captured
 
 
+#: Handed to the Anthropic client only so one can be constructed. Every request
+#: made with it is intercepted before it leaves the process — see
+#: `baseline_run_envelope`, which asserts that nothing was sent.
+_OFFLINE_API_KEY = "offline-capture-never-sent"
+
+
+class _PayloadCaptured(Exception):
+    """Raised inside the patched `create` so the request never goes out."""
+
+
+@dataclass(frozen=True)
+class RunEnvelope:
+    """Everything a baseline `--run` request carries besides the prompt itself.
+
+    Exists because all three fields are things this module does not write and
+    would not think to count: pydantic-ai synthesizes `tools` from
+    `output_type` and sets `tool_choice`, and only the system prompt appears in
+    this file's own source. Together they are the 628 tokens that made Table 1
+    and Table 2 disagree (decision 5)."""
+
+    system: str
+    tools: list[dict[str, Any]]
+    tool_choice: dict[str, Any]
+
+
+def baseline_run_envelope(kind: str, *, model: str = "claude-sonnet-5") -> RunEnvelope:
+    """The `--run` envelope, read off a real request rather than rebuilt.
+
+    Same argument as `tool_schemas`, and the same technique one layer lower.
+    `tool_schemas` can use pydantic-ai's `FunctionModel` because it only needs
+    the tool *definitions*; this needs the bytes the Anthropic client actually
+    posts, and those differ — the client strips the `title` key pydantic-ai
+    puts in the JSON schema (13 tokens on this output type) and adds a
+    `tool_choice` (120). A `FunctionModel` capture would miss both, in the
+    direction that under-states the baseline.
+
+    Runs offline and sends nothing: the client is built with a placeholder key
+    and its `create` is patched to record its arguments and raise before any
+    HTTP call. The patch is applied to the type of the live client's own beta
+    messages resource rather than to an imported class, because that is the
+    only version of this that stays correct — pydantic-ai posts through
+    `client.beta.messages.create`, and patching `anthropic.resources.messages`
+    (or the sync client) captures nothing at all while looking like it worked.
+    The empty-capture guard below is what turns that silence into a failure."""
+    captured: dict[str, Any] = {}
+
+    async def capture(self: Any, **kwargs: Any) -> Any:
+        captured.update(kwargs)
+        raise _PayloadCaptured
+
+    anthropic_model = AnthropicModel(
+        model, provider=AnthropicProvider(api_key=_OFFLINE_API_KEY)
+    )
+    agent: Agent = Agent(
+        anthropic_model,
+        output_type=OUTPUT_TYPES[kind],
+        system_prompt=_BASELINE_SYSTEM_PROMPT,
+    )
+    resource = anthropic_model.client.beta.messages
+    original = type(resource).create
+    type(resource).create = capture  # type: ignore[method-assign]
+    try:
+        agent.run_sync(".")
+    except BaseException:  # noqa: BLE001 — the interception is the success path
+        pass
+    finally:
+        type(resource).create = original  # type: ignore[method-assign]
+
+    if not captured:
+        # Loud, not degraded, for the same reason as tool_schemas': an empty
+        # capture would silently report the run envelope as the system prompt
+        # alone — which is precisely the wrong number this function exists to
+        # stop being published.
+        raise RuntimeError(
+            "captured no request payload — pydantic-ai no longer posts through "
+            "client.beta.messages.create, so the run envelope is unmeasured"
+        )
+    return RunEnvelope(
+        system=captured.get("system") or "",
+        tools=[dict(tool) for tool in (captured.get("tools") or [])],
+        tool_choice=dict(captured.get("tool_choice") or {}),
+    )
+
+
 @dataclass(frozen=True)
 class ArmCounts:
     """One (use case, format) point on the part-(C) curve: both arms, counted
@@ -474,6 +608,20 @@ class ArmCounts:
     baseline: ContextCount
     dale: ContextCount
     dale_without_tools: ContextCount
+    #: The baseline under the *run* condition — the same prompt plus everything
+    #: a `--run` request actually carries. Optional because a counter that
+    #: cannot be asked for it (the offline test double predates it) should get
+    #: a missing number rather than a wrong one.
+    baseline_run: ContextCount | None = None
+
+    @property
+    def run_envelope_tokens(self) -> int | None:
+        """What the run condition adds to the count condition — the number that
+        made Tables 1 and 2 disagree. Reported rather than derived at the call
+        site so a table can state its condition instead of implying one."""
+        if self.baseline_run is None:
+            return None
+        return self.baseline_run.tokens - self.baseline.tokens
 
     @property
     def tool_schema_tokens(self) -> int:
@@ -489,18 +637,36 @@ class ArmCounts:
         is the expected and honest result at small dataset sizes."""
         return self.baseline.tokens / self.dale.tokens if self.dale.tokens else 0.0
 
-    def render(self) -> str:
-        return "\n".join(
+    def render(self, *, conditions: str = "both") -> str:
+        """`conditions` is "count", "run" or "both" — which baseline number to
+        print. A caller assembling a table asks for the one condition that
+        table is in, so the other cannot be copied out of the output by
+        mistake; "both" is for reading, not for transcribing."""
+        lines = [
+            f"{self.use_case} @ {self.model}: {self.handles} handle(s), "
+            f"{self.records:,} records, serialized as {self.fmt}",
+        ]
+        if conditions in ("count", "both"):
+            lines.append(
+                f"  baseline, count condition:     {self.baseline.render()} tokens "
+                f"(prompt only)"
+            )
+        if self.baseline_run is not None and conditions in ("run", "both"):
+            lines.append(
+                f"  baseline, run condition:       {self.baseline_run.render()} tokens "
+                f"(prompt + {self.run_envelope_tokens} envelope: system prompt, "
+                f"output tool, tool_choice)"
+            )
+        lines.extend(
             [
-                f"{self.use_case} @ {self.model}: {self.handles} handle(s), "
-                f"{self.records:,} records, serialized as {self.fmt}",
-                f"  baseline (raw data in prompt): {self.baseline.render()} tokens",
                 f"  DALE (first turn):             {self.dale.render()} tokens "
                 f"({self.tool_schema_tokens:,} of them tool schemas, "
                 f"{self.dale_without_tools.tokens:,} prompt + task)",
-                f"  baseline / DALE:               {self.ratio:.2f}x",
+                f"  baseline / DALE:               {self.ratio:.2f}x "
+                f"(count condition)",
             ]
         )
+        return "\n".join(lines)
 
 
 def count_arms(
@@ -510,6 +676,7 @@ def count_arms(
     fmt: str = "csv",
     model: str | None = None,
     privacy_mode: bool = False,
+    run_condition: bool = True,
 ) -> ArmCounts:
     """Count both arms for one use case.
 
@@ -531,6 +698,20 @@ def count_arms(
     prompt = build_baseline_prompt(baseline_registry, task, fmt=fmt)
     baseline = measure_tokens(counter, user_text=prompt)
 
+    # The same prompt under the condition `--run` actually sends it. Counted
+    # here, beside the other number, so the two can never again end up in one
+    # table by way of two code paths — see decision 5.
+    baseline_run = None
+    if run_condition:
+        envelope = baseline_run_envelope(EXPECTED_ANSWERS[use_case]().kind)
+        baseline_run = measure_tokens(
+            counter,
+            user_text=prompt,
+            system=envelope.system,
+            tools=envelope.tools,
+            tool_choice=envelope.tool_choice,
+        )
+
     # Only the DALE arm takes privacy_mode: the baseline arm's whole premise is
     # that the data is in the prompt, so a "private" baseline is not a thing
     # that exists -- that asymmetry is the finding, not an oversight.
@@ -549,6 +730,7 @@ def count_arms(
         baseline=baseline,
         dale=with_tools,
         dale_without_tools=without_tools,
+        baseline_run=baseline_run,
     )
 
 

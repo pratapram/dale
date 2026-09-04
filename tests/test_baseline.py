@@ -23,6 +23,7 @@ pytest.importorskip("pydantic_ai")
 
 import dale
 from eval.baseline import (
+    OUTPUT_TYPES,
     ArmCounts,
     ContextCount,
     ContextWindowExceeded,
@@ -33,6 +34,8 @@ from eval.baseline import (
     MappingAnswer,
     MappingEntry,
     OrderedPairsAnswer,
+    _BASELINE_SYSTEM_PROMPT,
+    baseline_run_envelope,
     build_baseline_prompt,
     count_arms,
     fresh_registry,
@@ -57,6 +60,8 @@ def _words(**kwargs) -> int:
         text += " " + kwargs["system"]
     if kwargs.get("tools"):
         text += " " + json.dumps(list(kwargs["tools"]))
+    if kwargs.get("tool_choice"):
+        text += " " + json.dumps(dict(kwargs["tool_choice"]))
     return len(text.split())
 
 
@@ -190,11 +195,11 @@ def test_oversized_prompts_are_counted_in_chunks_and_marked_approximate():
     this seam exists to prevent."""
     calls: list[str] = []
 
-    def counter(*, user_text, system=None, tools=None):
+    def counter(*, user_text, system=None, tools=None, **kwargs):
         calls.append(user_text)
         if len(calls) == 1:
             raise ContextWindowExceeded("prompt too long")
-        return _words(user_text=user_text, system=system, tools=tools)
+        return _words(user_text=user_text, system=system, tools=tools, **kwargs)
 
     text = "\n".join(f"row {i}" for i in range(100))
     count = measure_tokens(counter, user_text=text, chunk_chars=100)
@@ -211,7 +216,7 @@ def test_chunking_splits_on_line_boundaries():
     neither the original nor the chunk."""
     seen: list[str] = []
 
-    def counter(*, user_text, system=None, tools=None):
+    def counter(*, user_text, system=None, tools=None, **kwargs):
         if not seen:
             seen.append(user_text)
             raise ContextWindowExceeded("too long")
@@ -287,6 +292,104 @@ def test_privacy_mode_drops_peek_from_the_counted_schemas():
     # measuring nothing.
     public = {s["name"]: s for s in tool_schemas(dale.DataRegistry())}["run_plan"]
     assert "PeekParamsPlanStep" in public["input_schema"]["$defs"]
+
+
+# --- the two measurement conditions (decision 5) ---------------------------
+
+
+def test_run_envelope_is_captured_not_rebuilt():
+    """The three things a --run request carries that this module never writes.
+
+    `tool_choice` and the output tool are added by pydantic-ai, and together
+    they are 590 of the 628 tokens that made Tables 1 and 2 of the paper
+    disagree. Pinned here because a hand-built model of the request would omit
+    them and look right."""
+    envelope = baseline_run_envelope("id_set")
+
+    assert envelope.system == _BASELINE_SYSTEM_PROMPT
+    assert [tool["name"] for tool in envelope.tools] == ["final_result"]
+    assert envelope.tool_choice == {"type": "any"}
+
+    # The client strips the `title` pydantic-ai puts in the JSON schema. Worth
+    # 13 tokens, and the reason this is captured off a real request rather than
+    # read from `OUTPUT_TYPES[...].model_json_schema()`.
+    assert "title" not in envelope.tools[0]["input_schema"]
+    assert "title" in OUTPUT_TYPES["id_set"].model_json_schema()
+
+
+def test_the_envelope_differs_by_answer_kind():
+    """It is constant across dataset *sizes*, not across use cases — the output
+    tool is whatever OUTPUT_TYPES[kind] produces.
+
+    Measured against claude-sonnet-5 the id_set envelope is 628 tokens and
+    ordered_pairs is 726, so a caption quoting one figure for a table that
+    spans both is wrong for some of its own rows. Only the two shared parts are
+    asserted to be identical; the tool is asserted to differ."""
+    id_set = baseline_run_envelope("id_set")
+    ordered = baseline_run_envelope("ordered_pairs")
+
+    assert id_set.system == ordered.system
+    assert id_set.tool_choice == ordered.tool_choice
+    assert id_set.tools != ordered.tools
+    assert _words(tools=ordered.tools) > _words(tools=id_set.tools)
+
+
+def test_run_envelope_needs_no_api_key_and_sends_nothing(monkeypatch):
+    """The capture builds a real Anthropic client. If it ever actually posted,
+    this file would stop being runnable without someone paying for it — which
+    the module docstring forbids."""
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    assert baseline_run_envelope("id_set").tool_choice == {"type": "any"}
+
+
+def test_run_condition_costs_more_than_the_count_condition():
+    counts = count_arms("uc3", _words)
+    assert counts.baseline_run is not None
+    assert counts.baseline_run.tokens > counts.baseline.tokens
+    assert counts.run_envelope_tokens == counts.baseline_run.tokens - counts.baseline.tokens
+
+
+def test_the_envelope_is_constant_across_dataset_sizes():
+    """Why the gap looked like a fixed system prompt: it does not scale with
+    the data, so it reads as a constant in any table that mixes conditions."""
+    small = count_arms("uc3", _words)
+    large = count_arms("uc3_large", _words)
+    assert large.baseline.tokens > small.baseline.tokens
+    assert small.run_envelope_tokens == large.run_envelope_tokens
+
+
+def test_the_ratio_uses_one_condition_and_says_which():
+    """A ratio silently built from the run condition's numerator and the count
+    condition's denominator is exactly the published error being fixed."""
+    counts = count_arms("uc3", _words)
+    assert counts.ratio == counts.baseline.tokens / counts.dale.tokens
+    assert "count condition" in counts.render()
+
+
+def test_render_prints_only_the_condition_asked_for():
+    """So a table can be transcribed from output that shows one number, not two.
+
+    Asserted on the `baseline, <c> condition:` lines rather than on the whole
+    string: the ratio line names its condition too, and always the count one,
+    which is the point of the test above."""
+    counts = count_arms("uc3", _words)
+
+    def baseline_lines(text: str) -> list[str]:
+        return [line.strip() for line in text.splitlines() if line.startswith("  baseline,")]
+
+    assert baseline_lines(counts.render(conditions="count")) == [
+        f"baseline, count condition:     {counts.baseline.render()} tokens (prompt only)".strip()
+    ]
+    assert len(baseline_lines(counts.render(conditions="run"))) == 1
+    assert baseline_lines(counts.render(conditions="run"))[0].startswith("baseline, run condition:")
+    assert len(baseline_lines(counts.render(conditions="both"))) == 2
+
+
+def test_run_condition_can_be_skipped():
+    counts = count_arms("uc3", _words, run_condition=False)
+    assert counts.baseline_run is None
+    assert counts.run_envelope_tokens is None
+    assert "run condition" not in counts.render()
 
 
 def test_count_arms_reports_the_dataset_size_it_measured():

@@ -23,6 +23,13 @@ Flags:
                           JSON curve would inflate the baseline for a reason
                           unrelated to DALE. Pass `json` to show that gap, not
                           to report it as the baseline.
+  --condition c|r|both    which baseline measurement condition to report:
+                          `count` is the prompt alone, `run` adds the 628-token
+                          envelope a --run request really carries (system
+                          prompt, output tool, tool_choice), `both` (default)
+                          shows them side by side. Quote one condition per
+                          table — mixing them is what made Tables 1 and 2 of
+                          the paper disagree.
   --count-only            (default) count tokens for both arms, no inference.
   --run                   also run the baseline through the model and grade it
                           against eval.use_cases.EXPECTED_ANSWERS. Costs real
@@ -85,6 +92,16 @@ def main() -> None:
         help="also run the baseline through the model and grade it (costs inference)",
     )
     parser.add_argument(
+        "--condition",
+        choices=("count", "run", "both"),
+        default="both",
+        help="which measurement condition to report for the baseline arm. 'count' is the "
+        "prompt alone; 'run' is the prompt plus the 628-token envelope a --run request "
+        "actually carries (system prompt, output tool, tool_choice); 'both' (default) "
+        "prints them side by side. Mixing the two in one table is the bug this flag "
+        "exists to make hard — see decision 5 in eval/baseline.py.",
+    )
+    parser.add_argument(
         "--max-requests",
         type=int,
         default=None,
@@ -101,15 +118,15 @@ def main() -> None:
 
     counter = AnthropicTokenCounter(args.model)
     print(f"Counting context for {args.use_case} against {args.model}...\n", flush=True)
-    print(
-            count_arms(
-                args.use_case,
-                counter,
-                fmt=args.format,
-                model=args.model,
-                privacy_mode=args.privacy,
-            ).render()
-        )
+    counts = count_arms(
+        args.use_case,
+        counter,
+        fmt=args.format,
+        model=args.model,
+        privacy_mode=args.privacy,
+        run_condition=args.condition in ("run", "both"),
+    )
+    print(counts.render(conditions=args.condition))
 
     if not args.run:
         return
