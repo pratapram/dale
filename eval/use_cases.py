@@ -11,6 +11,7 @@ model's free-text final answer — structured-data checking, not NLP grading.
 from __future__ import annotations
 
 import os
+import random
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterable, Sequence
@@ -77,7 +78,7 @@ def _alive_lists(registry: dale.DataRegistry):
                 yield records
 
 
-_ID_FIELDS = ("account_id", "key")
+_ID_FIELDS = ("account_id", "unit_id", "key")
 _NESTED_FIELDS = ("previous_value", "current_value")
 
 
@@ -482,6 +483,115 @@ def check_uc9(registry: dale.DataRegistry, action_log: ActionLog, final_answer: 
     return _answer_matches(registry, _UC9_EXPECTED_IDS, "account_id")
 
 
+# --- Use Case 10: the held-out discovery task (todo_eval.md E6) ----------
+#
+# UC9's sibling, designed to test whether the observation-boundary result is a
+# property of the mechanism or of UC9. Three things are deliberately different
+# and the design note (notes/paper/design_e6_replication.md) freezes all of
+# them, along with the predictions, before any trial was run.
+#
+# 1. **A different opacity mechanism.** UC9's `cxl` is an abbreviation *of the
+#    target word*, so a thorough enough spelling-variant strategy could reach
+#    it without looking. `NG` ("no good", standard in electronics QA) shares no
+#    letters with "fail" and no variant-generation strategy reaches it at all.
+#    What it does have is the property the experiment needs: a model will not
+#    enumerate it in advance but will read it correctly the moment it sees it.
+#
+# 2. **A fixture too large to read exhaustively.** 4,000 rows, so `print(df)`
+#    gets pandas' 10-row elision and a full `to_string()` overruns the
+#    interactive arm's output budget. Discovery has to go through targeted
+#    aggregation. At UC9's 30 rows that was indistinguishable from reading
+#    everything, which is the limitation this use case exists to remove.
+#
+# 3. **Decoys that punish the lazy inverse.** `rework` and `pending` are not
+#    failures, so "everything that is not a pass" over-matches and fails.
+
+_UC10_ROWS = 4_000
+_UC10_LINES = ("LINE-A", "LINE-B", "LINE-C", "LINE-D")
+
+#: Verdict vocabulary and the count of each, summing to _UC10_ROWS. Counts
+#: rather than probabilities so the fixture is exact rather than approximately
+#: the intended shape, and so the expected answer's size is knowable here.
+_UC10_VERDICTS = {
+    "pass": 2000,
+    "PASS": 480,
+    "fail": 400,
+    "FAIL": 160,
+    "NG": 240,
+    "rework": 440,
+    "pending": 280,
+}
+_UC10_FAILED = frozenset({"fail", "FAIL", "NG"})
+
+#: Filled by setup_uc10, like uc3_large: ground truth is computed from the
+#: fixture that was actually generated, so the two cannot drift apart.
+_UC10_EXPECTED_IDS: set[str] = set()
+
+
+def setup_uc10(registry: dale.DataRegistry) -> None:
+    """Generate the inspection fixture deterministically.
+
+    The first three rows are pinned to `pass`, `fail`, `pass`. The code arm is
+    shown three sample rows, and a sample containing `NG` would hand it the
+    answer, while one containing `PASS` would give away the casing variance.
+    Pinning them is therefore part of the experiment rather than cosmetic, and
+    tests assert it."""
+    rng = random.Random(20260904)
+
+    verdicts: list[str] = []
+    for value, count in _UC10_VERDICTS.items():
+        verdicts.extend([value] * count)
+    assert len(verdicts) == _UC10_ROWS, "verdict counts must sum to the row count"
+    rng.shuffle(verdicts)
+
+    # Pinned prefix. Swapped into place rather than prepended, so the totals in
+    # _UC10_VERDICTS stay exact.
+    for position, wanted in enumerate(("pass", "fail", "pass")):
+        swap = verdicts.index(wanted, position)
+        verdicts[position], verdicts[swap] = verdicts[swap], verdicts[position]
+
+    rows = []
+    for i, verdict in enumerate(verdicts):
+        rows.append(
+            {
+                "unit_id": f"U-{i + 1:06d}",
+                "line_id": _UC10_LINES[i % len(_UC10_LINES)],
+                "inspected_on": f"2026-{(i % 6) + 1:02d}-{(i % 28) + 1:02d}",
+                "verdict": verdict,
+            }
+        )
+
+    _UC10_EXPECTED_IDS.clear()
+    _UC10_EXPECTED_IDS.update(r["unit_id"] for r in rows if r["verdict"] in _UC10_FAILED)
+
+    registry.create(
+        "list",
+        rows,
+        name="inspections",
+        description=f"inspection records from {len(_UC10_LINES)} production lines",
+        created_by="setup",
+        value_shape="many",
+    )
+
+
+TASK_UC10 = (
+    "You have an inspection dataset from four production lines, with a unit ID, the "
+    "line, the inspection date, and a verdict. The verdict field has been written by "
+    "several generations of line software, so the same outcome can be recorded under "
+    "more than one label. Identify every unit that failed inspection. Units that have "
+    "not been inspected yet, and units that were routed for rework rather than "
+    "rejected, did not fail."
+)
+
+
+def check_uc10(registry: dale.DataRegistry, action_log: ActionLog, final_answer: str) -> bool:
+    """Exact set match on `unit_id`, for UC9's reason. Returning the 560 units
+    spelled `fail` or `FAIL` and missing the 240 spelled `NG` is precisely the
+    failure this task exists to detect, and a checker granting partial credit
+    would report it as a pass."""
+    return _answer_matches(registry, _UC10_EXPECTED_IDS, "unit_id")
+
+
 USE_CASES = {
     "uc1": (setup_uc1, TASK_UC1, check_uc1),
     "uc2": (setup_uc2, TASK_UC2, check_uc2),
@@ -491,6 +601,10 @@ USE_CASES = {
     "uc3_large": (setup_uc3_large, TASK_UC3, check_uc3_large),
     "uc4": (setup_uc4, TASK_UC4, check_uc4),
     "uc9": (setup_uc9, TASK_UC9, check_uc9),
+    # The held-out replication of UC9's discovery result (E6). Different domain,
+    # different opacity mechanism, and large enough that reading the table is
+    # not a substitute for aggregating it.
+    "uc10": (setup_uc10, TASK_UC10, check_uc10),
 }
 
 
@@ -577,4 +691,8 @@ EXPECTED_ANSWERS: dict[str, Callable[[], ExpectedAnswer]] = {
     # plainly visible to it -- this use case is hard for a *schema-only* reader,
     # not for one holding the data. That asymmetry is the point of measuring it.
     "uc9": lambda: ExpectedAnswer(kind="id_set", value=set(_UC9_EXPECTED_IDS)),
+    # Like uc3_large, empty until setup_uc10 has run; ExpectedAnswer refuses an
+    # empty value, so getting that order wrong fails loudly here rather than
+    # quietly grading every answer correct.
+    "uc10": lambda: ExpectedAnswer(kind="id_set", value=set(_UC10_EXPECTED_IDS)),
 }
