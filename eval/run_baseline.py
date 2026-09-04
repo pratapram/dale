@@ -108,7 +108,51 @@ def main() -> None:
         metavar="N",
         help="cap model requests per --run trial (pydantic-ai's own default is 50)",
     )
+    parser.add_argument(
+        "--exhaustive",
+        action="store_true",
+        help="append an instruction to scan every record and not stop at a plausible "
+        "number of matches. The E3 control for 'you prompted it badly'. This changes the "
+        "arm, so a run with it must never be quoted as the baseline curve.",
+    )
+    parser.add_argument(
+        "--thinking",
+        nargs="?",
+        const="on",
+        default=None,
+        metavar="LEVEL",
+        help="enable extended thinking, optionally at an effort level (minimal, low, "
+        "medium, high, xhigh). The E3 control for whether the cliff is a model answering "
+        "without doing the work: both failing families answered in under 60 output "
+        "tokens. Uses pydantic-ai's provider-agnostic setting so the treatment is the "
+        "same across providers. Changes the arm; never quote it as the baseline curve.",
+    )
+    parser.add_argument(
+        "--extra-body-file",
+        metavar="PATH",
+        default=None,
+        help="JSON file merged into the request body, for a provider whose switch the "
+        "generic --thinking setting does not reach. Alibaba's OpenAI-compatible endpoint "
+        "takes {\"enable_thinking\": true} and ignores the OpenAI reasoning parameter "
+        "without erroring, so without this a silently unapplied treatment would be "
+        "reported as 'thinking did not help this model'. A file rather than an inline "
+        "string so no JSON has to survive shell quoting.",
+    )
     args = parser.parse_args()
+
+    extra_body = None
+    if args.extra_body_file:
+        import json
+        from pathlib import Path
+
+        extra_body = json.loads(Path(args.extra_body_file).read_text())
+        if not isinstance(extra_body, dict):
+            parser.error("--extra-body-file must contain a JSON object")
+
+    levels = {"minimal", "low", "medium", "high", "xhigh"}
+    if args.thinking is not None and args.thinking != "on" and args.thinking not in levels:
+        parser.error(f"--thinking takes no value or one of {sorted(levels)}")
+    thinking = None if args.thinking is None else (True if args.thinking == "on" else args.thinking)
 
     # Same reasoning as run_trials.py: `--max-requests 0` is a real thing to
     # type and means the opposite of "unset", so it is rejected rather than
@@ -116,17 +160,36 @@ def main() -> None:
     if args.max_requests is not None and args.max_requests < 1:
         parser.error("--max-requests must be at least 1 (a trial needs at least one request)")
 
-    counter = AnthropicTokenCounter(args.model)
-    print(f"Counting context for {args.use_case} against {args.model}...\n", flush=True)
-    counts = count_arms(
-        args.use_case,
-        counter,
-        fmt=args.format,
-        model=args.model,
-        privacy_mode=args.privacy,
-        run_condition=args.condition in ("run", "both"),
-    )
-    print(counts.render(conditions=args.condition))
+    # Token counting goes through the Anthropic SDK's count_tokens endpoint, so
+    # it only means anything for an Anthropic model. A second-family run (E3)
+    # passes a prefixed id such as `openai:gpt-5.6`; counting is skipped rather
+    # than attempted against the wrong tokenizer, because a count produced by
+    # Anthropic's tokenizer and labelled with another provider's model is worse
+    # than no count at all.
+    counting_model = args.model if ":" not in args.model else None
+    if counting_model is not None:
+        counter = AnthropicTokenCounter(counting_model)
+        print(f"Counting context for {args.use_case} against {args.model}...\n", flush=True)
+        counts = count_arms(
+            args.use_case,
+            counter,
+            fmt=args.format,
+            model=counting_model,
+            privacy_mode=args.privacy,
+            run_condition=args.condition in ("run", "both"),
+        )
+        print(counts.render(conditions=args.condition))
+    elif not args.run:
+        parser.error(
+            f"{args.model!r} is not an Anthropic model id, so there is nothing to count. "
+            "Pass --run to execute it, or pass a bare Anthropic id to count."
+        )
+    else:
+        print(
+            f"Skipping the token count: {args.model!r} is not an Anthropic model and this "
+            "module counts with the Anthropic tokenizer.\n",
+            flush=True,
+        )
 
     if not args.run:
         return
@@ -135,11 +198,25 @@ def main() -> None:
         UsageLimits(request_limit=args.max_requests) if args.max_requests is not None else None
     )
     model = args.model if ":" in args.model else f"anthropic:{args.model}"
-    print(f"\nRunning {args.n} baseline trial(s) against {model}...\n", flush=True)
+    print(
+        f"\nRunning {args.n} baseline trial(s) against {model}"
+        + (" (+exhaustive-scan instruction)" if args.exhaustive else "")
+        + (f" (+thinking={thinking})" if thinking is not None else "")
+        + (f" (+extra_body={extra_body})" if extra_body else "")
+        + "...\n",
+        flush=True,
+    )
     successes = 0
     for i in range(args.n):
         result = run_baseline_trial(
-            i + 1, args.use_case, model, fmt=args.format, usage_limits=usage_limits
+            i + 1,
+            args.use_case,
+            model,
+            fmt=args.format,
+            usage_limits=usage_limits,
+            exhaustive=args.exhaustive,
+            thinking=thinking,
+            extra_body=extra_body,
         )
         successes += result.success
         outcome = "ok" if result.success else "FAILED"
