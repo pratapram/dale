@@ -68,6 +68,19 @@ class ToolCallLimitError(DaleError):
     code = "TOOL_CALL_LIMIT_EXCEEDED"
 
 
+class SessionBudgetExceededError(DaleError):
+    """The session's cumulative row budget is spent.
+
+    Raised rather than returned as an operation status, unlike the two
+    per-operation cost refusals. Those two are recoverable — the model can make
+    the operation smaller and try again — but once the session budget is gone
+    no smaller operation helps either, so handing the model something to retry
+    would *be* the runaway loop this limit exists to bound. Same reasoning, and
+    the same shape, as ToolCallLimitError above."""
+
+    code = "SESSION_BUDGET_EXCEEDED"
+
+
 class LoadError(DaleError):
     code = "LOAD_ERROR"
 

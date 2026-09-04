@@ -194,6 +194,17 @@ def _repetition_nudge_text(operation: str, payload: dict[str, Any], attempt_numb
     _repetition_stop_message below on purpose: the warning and the stop have to
     describe the same situation the same way, and splitting them apart is how
     they'd drift."""
+    if payload.get("status") == "cost_limit_exceeded":
+        # Deliberately never mentions confirm. This refusal is above the host's
+        # hard ceiling, where confirm does nothing, and the advice below would
+        # send the model round a loop it cannot exit — trading the security
+        # hole this status exists to close for a livelock.
+        return (
+            f"You have now made this exact {operation} call {attempt_number} times, and it was "
+            f"refused every time: the estimated result exceeds a hard limit set by the host. "
+            f"This refusal cannot be overridden — confirm=True does not apply to it. The only "
+            f"way forward is a smaller operation: filter the input first, or select fewer rows."
+        )
     if payload.get("status") == "cost_gate_exceeded":
         return (
             f"You have now made this exact {operation} call {attempt_number} times, and the "
@@ -218,6 +229,11 @@ def _repetition_stop_message(operation: str, payload: dict[str, Any], attempt_nu
     calls: UNKNOWN — " tells whoever reads the log that something went wrong
     inside DALE, when what actually happened is that the model kept asking for
     an expensive operation and never confirmed it."""
+    if payload.get("status") == "cost_limit_exceeded":
+        return (
+            f"stopped after {attempt_number} identical {operation} calls refused by the "
+            f"host's hard cost limit, which confirm=True cannot override"
+        )
     if payload.get("status") == "cost_gate_exceeded":
         return (
             f"stopped after {attempt_number} identical {operation} calls that the "
@@ -264,12 +280,22 @@ def _execute_and_log_step(
     try:
         output = dale.call_operation(registry, operation, call_params)
         payload = output.model_dump(exclude_none=True)
-    except dale.ToolCallLimitError as exc:
-        # The one DaleError that describes the session rather than the call:
-        # handing it back as a payload lets the model shrug it off and keep
+    except (dale.ToolCallLimitError, dale.SessionBudgetExceededError) as exc:
+        # The DaleErrors that describe the *session* rather than the call:
+        # handing one back as a payload lets the model shrug it off and keep
         # calling forever, which is what made max_tool_calls refuse work
         # without ever stopping the loop. Caught ahead of the broad handler
         # below (except clauses match in order) and re-raised after logging.
+        #
+        # SessionBudgetExceededError was added here after a security review
+        # found it missing: it had been written as a sibling of
+        # ToolCallLimitError, its own docstring says "same reasoning, same
+        # shape", and it was still routed to the broad handler below — so the
+        # budget refused work while the loop continued, reproducing this exact
+        # bug one limit later. The repetition backstop does not save it either:
+        # varying one parameter (a handle name) makes each call non-identical,
+        # so the identical-failure counter never rises. If a third
+        # session-scoped limit is ever added, it belongs in this tuple.
         payload = exc.to_payload()
         terminal = exc
     except dale.DaleError as exc:

@@ -1284,6 +1284,118 @@ def test_repeated_cost_gate_exceeded_is_described_as_the_gate_not_as_a_failure()
     assert "UNKNOWN" not in str(exc)
 
 
+def test_a_hard_cost_refusal_never_tells_the_model_to_set_confirm():
+    """The livelock guard for E0.
+
+    Adding the hard ceiling without touching this wording would swap a security
+    hole for a worse bug: the model would be told to "resend with confirm=True"
+    for a call where confirm does nothing, and would burn every remaining turn
+    resending it. The nudge and the stop message must both describe a refusal
+    that cannot be overridden, and must offer the one remedy that exists —
+    a smaller operation."""
+    # Same 100-row fan-out as _registry_with_a_gated_join, but with the hard
+    # ceiling set under it, so confirm is irrelevant rather than merely unset.
+    registry = dale.DataRegistry(
+        limits=dale.RegistryLimits(max_result_rows=50, hard_max_result_rows=80)
+    )
+    registry.create(
+        "list", [{"k": "shared"}] * 10, name="base", description="d", created_by="fixture"
+    )
+    registry.create(
+        "list",
+        [{"k": "shared", "v": i} for i in range(10)],
+        name="events",
+        description="d",
+        created_by="fixture",
+    )
+    dale.call_operation(
+        registry,
+        "group_by",
+        {"handle": "events", "key_fields": ["k"], "name": "grouped", "description": "d"},
+    )
+
+    log = ActionLog()
+    tool, params_model = _run_plan(log, repetition_limit=4)
+
+    def call():
+        # confirm=True set every time, and refused every time — the point.
+        step = dict(_GATED_JOIN_STEP, confirm=True)
+        return _batch(registry, tool, params_model, step)["results"][0]
+
+    assert call()["status"] == "cost_limit_exceeded"
+    assert call()["status"] == "cost_limit_exceeded"
+    warned = call()
+    with pytest.raises(AgentLoopTerminated) as excinfo:
+        call()
+
+    nudge = warned["repetition_warning"]
+    assert "hard limit" in nudge
+    assert "cannot be overridden" in nudge
+    assert "smaller operation" in nudge
+    # The regression this test exists for: never advise the one thing that
+    # cannot work.
+    assert "confirm=True does not apply" in nudge
+    assert "resend it with confirm=True" not in nudge
+    assert "UNKNOWN" not in nudge
+
+    assert "hard cost limit" in str(excinfo.value)
+    assert "confirm=True was never set" not in str(excinfo.value)
+    assert "UNKNOWN" not in str(excinfo.value)
+
+
+def test_the_session_budget_stops_the_loop_rather_than_being_handed_back():
+    """Found by security review, 2026-09-03 — the same bug this codebase had
+    already fixed once, one limit later.
+
+    AgentLoopTerminated's own docstring records that ToolCallLimitError used to
+    fall into the broad `except dale.DaleError` handler, becoming a payload the
+    model could shrug off, so max_tool_calls "refused work without ever
+    stopping the loop". SessionBudgetExceededError was written as its sibling —
+    its docstring says "same reasoning, same shape" — and was not added to the
+    same clause, reproducing the defect exactly.
+
+    The repetition backstop does not cover it: varying one parameter (the
+    handle name) makes each call non-identical, so the identical-failure
+    counter never rises."""
+    registry = dale.DataRegistry(
+        limits=dale.RegistryLimits(max_session_rows=60), files=dale.FileRegistry()
+    )
+    registry.create(
+        "list",
+        [{"k": "shared", "v": i} for i in range(50)],
+        name="src",
+        description="d",
+        created_by="fixture",
+    )
+    log = ActionLog()
+    tool, params_model = _run_plan(log)
+
+    def sorted_copy(name: str):
+        return _batch(
+            registry,
+            tool,
+            params_model,
+            {
+                "operation": "sort_by",
+                "intent": "order the rows",
+                "handle": "src",
+                "keys": [{"field": "v"}],
+                "name": name,
+                "description": "d",
+            },
+        )
+
+    assert sorted_copy("first")["results"][0]["status"] == "ok"
+
+    # Each call names a different handle, so nothing about it is a repetition.
+    # Only the budget can stop this, and it must stop the *loop*, not merely
+    # refuse the call.
+    with pytest.raises(AgentLoopTerminated) as excinfo:
+        for i in range(10):
+            sorted_copy(f"copy_{i}")
+    assert excinfo.value.code == "SESSION_BUDGET_EXCEEDED"
+
+
 # --- max_tool_calls (the session's total-call ceiling) ---------------------
 
 

@@ -18,6 +18,7 @@ from dale.errors import (
     HandleNotFoundError,
     InvalidParamsError,
     RegistryLimitError,
+    SessionBudgetExceededError,
     ToolCallLimitError,
 )
 from dale.files import FileRegistry
@@ -33,7 +34,20 @@ class RegistryLimits(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     max_handles: int = 10_000
+    #: Soft cost threshold. An operation estimated above this is refused with
+    #: `cost_gate_exceeded`, which the caller *may* override with confirm=True.
     max_result_rows: int = 1_000_000
+    #: Hard ceiling. Nothing overrides this — see record_work and dispatch's
+    #: ladder. Set at 10x the soft threshold so no existing workload changes
+    #: behaviour; the point is that a ceiling exists, not where it sits.
+    hard_max_result_rows: int = 10_000_000
+    #: Cumulative rows across the whole session. The per-operation limits above
+    #: say nothing about a thousand individually-modest calls, which is the
+    #: "Availability within budget" gap in notes/paper/threat_model.md. Ships
+    #: **on**: a safety property that has to be switched on is not a property
+    #: of the system, it is a property of one deployment. `None` disables it,
+    #: for an invoker that has its own accounting.
+    max_session_rows: int | None = 50_000_000
     max_result_bytes: int = 500_000_000
     max_tool_calls: int | None = None
 
@@ -127,6 +141,9 @@ class DataRegistry:
         self._storage: dict[str, Any] = {}
         self._meta: dict[str, DataHandle] = {}
         self._call_count = 0
+        self._session_rows = 0
+        self._budget_exhausted = False
+        self._rows_retained: dict[str, int] = {}
 
     @property
     def limits(self) -> RegistryLimits:
@@ -179,6 +196,22 @@ class DataRegistry:
 
         size = len(value)
 
+        # `size` is the handle's *addressable* length — rows for a list, keys
+        # for a dict — and that is what every LLM-facing surface should report,
+        # because it is what the model indexes into. It is the wrong number for
+        # resource accounting: a group_by over 100,000 records keyed on one
+        # field has size 1 and retains all 100,000. Charging `size` to the
+        # session budget let repeated group_by calls do work proportional to
+        # input x calls while the counter barely moved. `rows_retained` is that
+        # second, physical number, computed here where the value is in hand
+        # rather than re-derived by a caller who would have to guess the shape.
+        rows_retained = size
+        if type == "dict" and value_shape == "many":
+            rows_retained = sum(
+                len(bucket) if isinstance(bucket, (list, tuple, set)) else 1
+                for bucket in value.values()
+            )
+
         if type == "list":
             sample: list[Any] = value
         elif type == "dict":
@@ -208,6 +241,13 @@ class DataRegistry:
         )
         self._storage[name] = value
         self._meta[name] = meta
+        # Kept beside the metadata rather than on it. `DataHandle` is the
+        # object surfaced to the model, and this number is for the host's
+        # accounting only — putting it on the handle would send a field the
+        # model has no use for on every request, and would change the frozen
+        # trace baseline that scripts/capture_trace_baseline.py exists to
+        # protect. Both of which it did, before this was moved.
+        self._rows_retained[name] = rows_retained
         return meta
 
     def get(self, handle: str) -> Any:
@@ -220,11 +260,24 @@ class DataRegistry:
             raise HandleNotFoundError(f"no such handle: {handle!r}", details={"handle": handle})
         return self._meta[handle]
 
+    def rows_retained(self, handle: str) -> int:
+        """Records physically held by `handle`, as against `meta().size`'s
+        addressable length.
+
+        Equal for lists and sets. They differ for a `value_shape="many"` dict
+        (group_by), where `size` is the key count: a group_by of 100,000
+        records on a single-valued key has size 1 and retains all 100,000.
+        Resource accounting must use this one — charging `size` let repeated
+        group_by calls do work proportional to input x calls while the session
+        counter barely moved."""
+        return self._rows_retained.get(handle, self._meta[handle].size if handle in self._meta else 0)
+
     def release(self, handle: str) -> None:
         if handle not in self._storage:
             raise HandleNotFoundError(f"no such handle: {handle!r}", details={"handle": handle})
         del self._storage[handle]
         del self._meta[handle]
+        self._rows_retained.pop(handle, None)
 
     def handle_count(self) -> int:
         return len(self._storage)
@@ -246,6 +299,67 @@ class DataRegistry:
                 f"tool call limit exceeded ({limit})",
                 details={"limit": limit},
             )
+
+    @property
+    def session_rows(self) -> int:
+        """Rows this session has spent so far, against `max_session_rows`.
+
+        Read-only by construction: there is no setter, and nothing on the
+        LLM-facing operation surface reaches it. An operation that could reset
+        its own budget would be the same defect as a confirm flag that opens
+        its own gate."""
+        return self._session_rows
+
+    def record_work(self, rows: int, *, projected: bool = False) -> None:
+        """Charge `rows` against the session budget, or raise if it is spent.
+
+        Called twice per operation, and both are load-bearing:
+
+        - `projected=True` **before** execution, with the cost estimate. Without
+          this the budget is only ever discovered to be blown after the memory
+          has already been allocated, which is a report, not a limit. The
+          projection is not retained — the estimate is an approximation
+          (see cost.py) and only the real figure should accumulate.
+        - `projected=False` **after** execution, with the rows actually
+          produced. This is the path operations with no `cost_estimator` take,
+          and it is what closes the many-cheap-calls gap: every operation pays,
+          estimator or not.
+
+        Raises rather than returning a status. See SessionBudgetExceededError
+        for why that asymmetry with the per-operation refusals is deliberate."""
+        prospective = self._session_rows + max(rows, 0)
+        # Accounting and enforcement are separate on purpose. `max_session_rows
+        # = None` turns off the *limit*, not the *counter*: it exists for an
+        # invoker doing its own accounting, and a counter that stopped counting
+        # would leave that invoker nothing to account with.
+        limit = self._limits.max_session_rows
+
+        # Exhaustion is terminal, and has to be, because the first version of
+        # this method raised *before* recording anything. The counter therefore
+        # never advanced past a refusal, the budget sat permanently below the
+        # limit, and the identical refusal could be produced forever — each
+        # attempt doing its full work first. A budget that refuses without ever
+        # counting the refusal is a report, not a limit.
+        if self._budget_exhausted:
+            raise SessionBudgetExceededError(
+                f"session row budget exhausted ({limit:,} rows)"
+                if limit is not None
+                else "session row budget exhausted",
+                details={"limit": limit, "spent": self._session_rows},
+            )
+        if limit is not None and prospective > limit:
+            self._budget_exhausted = True
+            # Saturate rather than leave the counter short: the work this call
+            # represents was either done or refused, and in both cases the
+            # session is finished. Reporting it as still having headroom would
+            # be the same lie the flag exists to stop.
+            self._session_rows = limit
+            raise SessionBudgetExceededError(
+                f"session row budget exhausted ({limit:,} rows)",
+                details={"limit": limit, "spent": prospective},
+            )
+        if not projected:
+            self._session_rows = prospective
 
     def materialize(self, handle: str) -> Any:
         """Test/dev-only full-value accessor. NOT part of the LLM-facing

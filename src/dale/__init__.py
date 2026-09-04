@@ -38,6 +38,7 @@ from dale.errors import (
     LoadError,
     OperationNotFoundError,
     RegistryLimitError,
+    SessionBudgetExceededError,
     ToolCallLimitError,
     TypeMismatchError,
 )
@@ -107,6 +108,7 @@ __all__ = [
     "FieldCollisionError",
     "DivisionByZeroError",
     "RegistryLimitError",
+    "SessionBudgetExceededError",
     "ToolCallLimitError",
     "LoadError",
     "ExportError",

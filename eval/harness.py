@@ -108,9 +108,11 @@ class TrialSummary:
         """Fraction of logged operation calls that were rejected (status ==
         "error") — the metric the evaluation pilot added to test whether a
         closed, schema-validated action space produces fewer wasted turns
-        from bad emissions than free-form code generation. `cost_gate_exceeded`
-        is not counted as wasted — it's a correct safety response to an
-        oversized op, not a mistake."""
+        from bad emissions than free-form code generation. Neither
+        `cost_gate_exceeded` nor `cost_limit_exceeded` counts as wasted — both
+        are correct safety responses to an oversized op, not mistakes. (They
+        do still count toward repetition detection, which asks a different
+        question: not "was this call a mistake?" but "is this model stuck?")"""
         total = sum(len(r.action_log.entries) for r in self.results)
         if not total:
             return 0.0

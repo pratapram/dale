@@ -29,7 +29,13 @@ class ConfirmableParams(BaseModel):
 class OperationOutput(BaseModel):
     model_config = ConfigDict(arbitrary_types_allowed=True)
 
-    status: Literal["ok", "cost_gate_exceeded"]
+    #: `cost_gate_exceeded` is the *soft* refusal: over the estimate threshold,
+    #: and the caller may retry with confirm=True. `cost_limit_exceeded` is the
+    #: hard one: over RegistryLimits.hard_max_result_rows, where confirm is
+    #: irrelevant and retrying unchanged can never succeed. They are separate
+    #: statuses rather than one, because the agent layer has to tell the model
+    #: two different things — see dale.agent.execution._repetition_warning.
+    status: Literal["ok", "cost_gate_exceeded", "cost_limit_exceeded"]
     handle: DataHandle | None = None
     result: Any = None
     estimate: CostEstimate | None = None
