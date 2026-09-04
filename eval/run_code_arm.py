@@ -57,6 +57,14 @@ def main() -> None:
     parser.add_argument("--timeout", type=float, default=60.0, metavar="SECONDS")
     parser.add_argument("--max-requests", type=int, default=None, metavar="N")
     parser.add_argument("--keep-code", metavar="DIR", help="write each program to DIR")
+    parser.add_argument(
+        "--prompt-discovery",
+        action="store_true",
+        help="add a generic instruction to inspect a categorical column's distinct values "
+        "before comparing against them. One cell of the 2x2 discovery control; the "
+        "instruction names no field and no task, so it makes introspection salient without "
+        "supplying the answer.",
+    )
     args = parser.parse_args()
 
     if args.max_requests is not None and args.max_requests < 1:
@@ -91,6 +99,7 @@ def main() -> None:
                 fixture,
                 usage_limits=usage_limits,
                 timeout_s=args.timeout,
+                prompt_discovery=args.prompt_discovery,
             )
             results.append(result)
 

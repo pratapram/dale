@@ -269,6 +269,7 @@ def run_trial(
     operations: Any = ALL_OPERATIONS,
     privacy_mode: bool = False,
     registry_factory: Callable[[], dale.DataRegistry] | None = None,
+    peek_at_every_step: bool = True,
 ) -> TrialResult:
     """`registry_factory` lets a caller build the registry itself instead of
     taking the default one below. Added for the adversarial arm (eval/attacks.py),
@@ -302,6 +303,13 @@ def run_trial(
         model=model,
         verbosity="debug" if verbose else "quiet",
         max_steps_per_call=max_steps_per_call,
+        # `peek_at_every_step=False` is the discovery control: `peek` and
+        # `describe` stay in the catalog, but nothing surfaces values on its
+        # own, so the model must choose to introspect. That matches what the
+        # code-generation arm faces, where inspecting distinct values is one
+        # method call away and simply has to be thought of. Without this the
+        # UC9 comparison confounds the action space with the affordance.
+        peek_at_every_step=peek_at_every_step,
         # Explicitly the whole catalog, not the default. build_agent's default
         # is CORE_OPERATIONS, which excludes window_flag and graph_walk_resolve
         # -- uc2 and uc4 would silently become unsolvable, and every other
@@ -364,6 +372,7 @@ def run_trials(
     usage_limits: Any | None = None,
     operations: Any = ALL_OPERATIONS,
     privacy_mode: bool = False,
+    peek_at_every_step: bool = True,
 ) -> TrialSummary:
     """Prints progress at two levels, both flushed immediately rather than
     buffered until the whole batch finishes: per-trial start/elapsed-time
@@ -394,6 +403,7 @@ def run_trials(
             usage_limits=usage_limits,
             operations=operations,
             privacy_mode=privacy_mode,
+            peek_at_every_step=peek_at_every_step,
         )
         elapsed = time.monotonic() - start
         outcome = "ok" if result.success else "FAILED"

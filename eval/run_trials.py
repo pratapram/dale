@@ -49,6 +49,15 @@ def main() -> None:
         help="cap steps per turn; 1 is the unbatched condition (Section 4.2 part F)",
     )
     parser.add_argument(
+        "--no-auto-inspect",
+        action="store_true",
+        help="withhold the automatic peek/describe block, so the model must choose to "
+        "introspect. `peek` and `describe` stay in the catalog. This is the discovery "
+        "control for the UC9 comparison: it matches what the code-generation arm faces, "
+        "where inspecting distinct values is one method call away and merely has to be "
+        "thought of. Distinct from --privacy, which removes the values entirely.",
+    )
+    parser.add_argument(
         "--privacy",
         action="store_true",
         help="run under privacy_mode: no peek block in the prompt, peek withheld as an "
@@ -111,6 +120,7 @@ def main() -> None:
         usage_limits=usage_limits,
         operations=operations,
         privacy_mode=args.privacy,
+        peek_at_every_step=not args.no_auto_inspect,
     )
     print(summary.render())
 

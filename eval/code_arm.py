@@ -213,7 +213,23 @@ _SYSTEM_PROMPT = (
 )
 
 
-def build_prompt(use_case: str, fixture: Fixture, kind: str) -> str:
+#: The discovery instruction, for the other half of the 2x2 control.
+#:
+#: Deliberately generic. It says *inspect the data before assuming what is in
+#: it*, and names no field, no task and no expected vocabulary, because an
+#: instruction that pointed at the status column would be telling the model the
+#: answer rather than making discovery salient. The claim under test is that
+#: models do not introspect unless prompted to, not that they cannot.
+DISCOVERY_INSTRUCTION = (
+    "\n\nBefore you write any comparison against a categorical column, first inspect the "
+    "distinct values that column actually contains and base your logic on what you find. "
+    "Do not assume a column's values match what you would expect from its name."
+)
+
+
+def build_prompt(
+    use_case: str, fixture: Fixture, kind: str, *, prompt_discovery: bool = False
+) -> str:
     """Task, files, schema, and the required output shape.
 
     The task text is the *same string* the other two arms are given, verbatim.
@@ -236,6 +252,7 @@ def build_prompt(use_case: str, fixture: Fixture, kind: str) -> str:
         "Write only the program. It will be executed as-is with no edits, so it must run "
         "top to bottom without user input and without network access. Do not print the "
         "answer instead of writing the file."
+        + (DISCOVERY_INSTRUCTION if prompt_discovery else "")
     )
 
 
@@ -303,8 +320,12 @@ def run_code_arm_trial(
     *,
     usage_limits: Any | None = None,
     timeout_s: float = 60.0,
+    prompt_discovery: bool = False,
 ) -> CodeArmResult:
-    """One trial: ask the model for a program, run it, grade what it wrote."""
+    """One trial: ask the model for a program, run it, grade what it wrote.
+
+    `prompt_discovery` adds DISCOVERY_INSTRUCTION, which is one cell of the 2x2
+    control described there. Everything else is held identical."""
     from pydantic import BaseModel, Field
     from pydantic_ai import Agent
     from pydantic_ai.usage import RunUsage
@@ -315,7 +336,9 @@ def run_code_arm_trial(
         )
 
     expected = EXPECTED_ANSWERS[use_case]()
-    prompt = build_prompt(use_case, fixture, expected.kind)
+    prompt = build_prompt(
+        use_case, fixture, expected.kind, prompt_discovery=prompt_discovery
+    )
 
     agent: Agent = Agent(model, output_type=GeneratedProgram, system_prompt=_SYSTEM_PROMPT)
     accumulator = RunUsage()
