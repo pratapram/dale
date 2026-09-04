@@ -315,12 +315,21 @@ def run_code(
     memory_bytes: int = 2 * 1024**3,
     cpu_seconds: int = 60,
     answer_filename: str = "answer.json",
+    workdir: Path | None = None,
 ) -> SandboxResult:
     """Execute `code` in a contained subprocess and report what it did.
 
     The program is handed a scratch directory as its cwd, with the fixture CSVs
     copied in, and is told to write its answer to `answer.json` there. Nothing
     it writes reaches the repository.
+
+    `workdir` makes that directory outlive the call, which is what the
+    multi-turn arm needs: successive cells have to see the files earlier cells
+    wrote, or "multi-turn" is only "one-shot, repeated". The caller owns the
+    directory's lifetime and is responsible for it being a scratch location.
+    Fixture CSVs are copied in only on the first call, since a later cell may
+    legitimately have overwritten one and re-copying would silently undo the
+    program's own work.
 
     Containment is deliberately several independent mechanisms rather than one:
     a fresh cwd, `-I` (isolated mode: no user site-packages, no PYTHONPATH, no
@@ -333,13 +342,19 @@ def run_code(
     **Not claimed to be a security boundary for untrusted input.** It contains
     model output during an experiment on a developer machine. `src/dale/`
     imports none of this, and nothing in the shipped library executes code."""
+    import contextlib
     import shutil
     import time
 
-    with tempfile.TemporaryDirectory(prefix="dale-codearm-") as scratch:
-        root = Path(scratch)
+    with contextlib.ExitStack() as stack:
+        if workdir is None:
+            root = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="dale-codearm-")))
+        else:
+            root = Path(workdir)
+            root.mkdir(parents=True, exist_ok=True)
         for csv in sorted(Path(data_dir).glob("*.csv")):
-            shutil.copy2(csv, root / csv.name)
+            if not (root / csv.name).exists():
+                shutil.copy2(csv, root / csv.name)
 
         events_path = root / "_dale_events.json"
         script = root / "_program.py"
