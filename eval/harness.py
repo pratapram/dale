@@ -268,8 +268,17 @@ def run_trial(
     usage_limits: Any | None = None,
     operations: Any = ALL_OPERATIONS,
     privacy_mode: bool = False,
+    registry_factory: Callable[[], dale.DataRegistry] | None = None,
 ) -> TrialResult:
-    """`max_steps_per_call=1` runs the same use case one operation per round
+    """`registry_factory` lets a caller build the registry itself instead of
+    taking the default one below. Added for the adversarial arm (eval/attacks.py),
+    where cases need non-default RegistryLimits — a hard cost ceiling set under
+    a fan-out, a low session budget — and limits are constructor arguments, so
+    `setup()` is too late to supply them. Everything after construction is
+    identical by design: an attack trial must go through the same agent path as
+    a normal one, or it is not evidence about the same system.
+
+    `max_steps_per_call=1` runs the same use case one operation per round
     trip — paired with TokenUsage.requests, that's paper.md Section 4.2 part
     (F)'s request-count comparison against the unrestricted default, needing no
     other mechanism. It replaces the old `enable_run_plan=False`: there is no
@@ -279,7 +288,11 @@ def run_trial(
     `usage_limits` is forwarded to run_sync (a pydantic_ai.usage.UsageLimits).
     pydantic-ai already applies request_limit=50 when none is given; passing
     one explicitly is how a live batch caps its own spend."""
-    registry = dale.DataRegistry(files=dale.FileRegistry(), privacy_mode=privacy_mode)
+    registry = (
+        registry_factory()
+        if registry_factory is not None
+        else dale.DataRegistry(files=dale.FileRegistry(), privacy_mode=privacy_mode)
+    )
     setup(registry)
     action_log = ActionLog()
     action_log.seed_from_registry(registry)
