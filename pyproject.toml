@@ -38,6 +38,13 @@ dev = [
 agent = [
     "pydantic-ai>=0.4",
 ]
+# The code-generation arm (eval/code_arm.py) only. Separate from `agent`
+# because pandas is what the *comparison* runs, not something dale itself
+# needs, and a reader checking dale's dependency footprint should not find a
+# dataframe library in it. Nothing in src/dale/ imports pandas.
+codearm = [
+    "pandas>=2.0",
+]
 
 [build-system]
 requires = ["hatchling >= 1.26"]
