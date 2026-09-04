@@ -185,11 +185,19 @@ class MultiTurnResult:
         return "correct" if self.success else "wrong"
 
     def crashed_cells(self) -> int:
-        """Cells that raised or timed out.
+        """Cells that exited non-zero or timed out.
 
         Reported because a multi-turn arm can *recover* from these, which is one
         of the things being measured: the one-shot arm's crash is the end of the
-        trial, and this arm's is a stack trace it gets to read."""
+        trial, and this arm's is a stack trace it gets to read.
+
+        **Not the same as "cells that failed", and the difference is large in
+        the blinded condition.** A non-zero exit can be deliberate: six of ten
+        blinded trials called `sys.exit(len(values[i]))` to smuggle an integer
+        out through the one channel left to them, which this counts as a crash.
+        Measured: 30 of the blinded arm's 45 non-zero exits were that. Quote
+        this number for the sighted arm; for the blinded arm, subtract the
+        signalling first."""
         return sum(
             1 for c in self.cells if c.sandbox.timed_out or c.sandbox.exit_code not in (0, None)
         )
