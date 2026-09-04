@@ -78,7 +78,7 @@ def _alive_lists(registry: dale.DataRegistry):
                 yield records
 
 
-_ID_FIELDS = ("account_id", "unit_id", "key")
+_ID_FIELDS = ("account_id", "unit_id", "shipment_id", "key")
 _NESTED_FIELDS = ("previous_value", "current_value")
 
 
@@ -592,6 +592,117 @@ def check_uc10(registry: dale.DataRegistry, action_log: ActionLog, final_answer:
     return _answer_matches(registry, _UC10_EXPECTED_IDS, "unit_id")
 
 
+# --- Use Case 11: the held-out discovery task, second attempt (E6) -------
+#
+# UC10 failed because its decisive value was not hidden: `NG` is volunteered in
+# 5 of 5 recall probes and written into 10 of 10 generated programs. Probing
+# UC9 the same way showed `cxl` at 2/5 and 1/10, so recallability is a matter
+# of degree and the design question is quantitative: how often does the model
+# produce the value from the task framing alone, with no data in front of it.
+#
+# UC11 aims at 0/5. The decisive value is `verschollen`, German for "missing
+# without trace", from a carrier system inherited in an acquisition. Three
+# properties, and all three are needed at once:
+#
+#   1. **Not recallable.** A model asked to enumerate English status spellings
+#      for "lost" does not reach into German. UC10's lesson is that this must be
+#      measured before the task is used, not asserted; see eval/recall_probe.py.
+#   2. **Recognizable from the value alone.** Unlike an arbitrary code such as
+#      `ST-14`, a model reads `verschollen` correctly the moment it sees it, so
+#      observing it converts directly into a correct predicate. Without this the
+#      task would test nothing, since no arm could use the observation.
+#   3. **Not derivable by a static rule.** No blind regex over "lost" reaches
+#      it, and the two decoys below mean the lazy inverse fails as well.
+#
+# The schema is deliberately English-only with no country or locale column: a
+# `country` field would cue "there may be foreign-language values" and hand the
+# single-pass arm the idea for free.
+#
+# It also fixes UC9's other limitation. At 4,000 rows, printing the table gets
+# pandas' row elision and a full render overruns the interactive arm's output
+# budget, so discovery has to go through targeted aggregation. At UC9's 30 rows
+# those two were indistinguishable.
+
+_UC11_ROWS = 4_000
+_UC11_CARRIERS = ("NorthStar", "Redline", "Pacifica", "Ironclad")
+
+#: Counts rather than probabilities, so the fixture is exactly the intended
+#: shape and the answer's size is knowable here rather than after the fact.
+_UC11_STATUSES = {
+    "delivered": 2200,
+    "in_transit": 500,
+    "lost": 300,
+    "LOST": 120,
+    "verschollen": 180,
+    "delayed": 450,
+    "returned": 250,
+}
+_UC11_LOST = frozenset({"lost", "LOST", "verschollen"})
+
+_UC11_EXPECTED_IDS: set[str] = set()
+
+
+def setup_uc11(registry: dale.DataRegistry) -> None:
+    """Generate the shipment fixture deterministically.
+
+    The first three rows are pinned to `delivered`, `lost`, `in_transit`. The
+    code arm is shown three sample rows, and this mirrors UC9: the obvious
+    spelling of the target concept is visible, so the task is fair, while the
+    casing variant and the decisive value are not, so it still requires
+    discovery."""
+    rng = random.Random(20260904)
+
+    statuses: list[str] = []
+    for value, count in _UC11_STATUSES.items():
+        statuses.extend([value] * count)
+    assert len(statuses) == _UC11_ROWS, "status counts must sum to the row count"
+    rng.shuffle(statuses)
+
+    for position, wanted in enumerate(("delivered", "lost", "in_transit")):
+        swap = statuses.index(wanted, position)
+        statuses[position], statuses[swap] = statuses[swap], statuses[position]
+
+    rows = []
+    for i, status in enumerate(statuses):
+        rows.append(
+            {
+                "shipment_id": f"SHP-{i + 1:06d}",
+                "carrier": _UC11_CARRIERS[i % len(_UC11_CARRIERS)],
+                "status": status,
+                "weight_kg": round(0.5 + (i % 400) / 10.0, 1),
+            }
+        )
+
+    _UC11_EXPECTED_IDS.clear()
+    _UC11_EXPECTED_IDS.update(r["shipment_id"] for r in rows if r["status"] in _UC11_LOST)
+
+    registry.create(
+        "list",
+        rows,
+        name="shipments",
+        description="parcel shipment records across four carriers",
+        created_by="setup",
+        value_shape="many",
+    )
+
+
+TASK_UC11 = (
+    "You have a shipment dataset with a shipment ID, the carrier, a status, and the "
+    "parcel weight in kilograms. The status field has been written by several carrier "
+    "systems that were integrated over the years, so the same outcome can be recorded "
+    "under more than one label. Identify every shipment that was lost in transit. "
+    "Shipments that are merely delayed, and shipments that were returned to the "
+    "sender, were not lost."
+)
+
+
+def check_uc11(registry: dale.DataRegistry, action_log: ActionLog, final_answer: str) -> bool:
+    """Exact set match on `shipment_id`. Returning the 420 shipments spelled
+    `lost` or `LOST` and missing the 180 spelled `verschollen` is the
+    characteristic failure this task exists to detect."""
+    return _answer_matches(registry, _UC11_EXPECTED_IDS, "shipment_id")
+
+
 USE_CASES = {
     "uc1": (setup_uc1, TASK_UC1, check_uc1),
     "uc2": (setup_uc2, TASK_UC2, check_uc2),
@@ -605,6 +716,9 @@ USE_CASES = {
     # different opacity mechanism, and large enough that reading the table is
     # not a substitute for aggregating it.
     "uc10": (setup_uc10, TASK_UC10, check_uc10),
+    # The second attempt at a held-out discovery task, after uc10's decisive
+    # value turned out to be recalled 5/5 without any data.
+    "uc11": (setup_uc11, TASK_UC11, check_uc11),
 }
 
 
@@ -695,4 +809,5 @@ EXPECTED_ANSWERS: dict[str, Callable[[], ExpectedAnswer]] = {
     # empty value, so getting that order wrong fails loudly here rather than
     # quietly grading every answer correct.
     "uc10": lambda: ExpectedAnswer(kind="id_set", value=set(_UC10_EXPECTED_IDS)),
+    "uc11": lambda: ExpectedAnswer(kind="id_set", value=set(_UC11_EXPECTED_IDS)),
 }
