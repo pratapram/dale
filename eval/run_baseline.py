@@ -128,6 +128,16 @@ def main() -> None:
         "same across providers. Changes the arm; never quote it as the baseline curve.",
     )
     parser.add_argument(
+        "--rows",
+        type=int,
+        default=None,
+        metavar="N",
+        help="row count for uc3_large, equivalent to setting $DALE_SCALE_ROWS. A flag "
+        "rather than an environment-variable prefix because `VAR=x cmd` is not statically "
+        "analyzable and prompts for permission on every invocation. `scale_rows()` reads "
+        "the variable at call time, which is what makes setting it here work.",
+    )
+    parser.add_argument(
         "--extra-body-file",
         metavar="PATH",
         default=None,
@@ -139,6 +149,15 @@ def main() -> None:
         "string so no JSON has to survive shell quoting.",
     )
     args = parser.parse_args()
+
+    if args.rows is not None:
+        import os
+
+        from eval.use_cases import SCALE_ROWS_ENV
+
+        if args.rows < 100:
+            parser.error("--rows must be at least 100 (scale_rows' own floor)")
+        os.environ[SCALE_ROWS_ENV] = str(args.rows)
 
     extra_body = None
     if args.extra_body_file:
