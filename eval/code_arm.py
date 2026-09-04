@@ -34,10 +34,19 @@ arm owns — which is the property that makes any of these numbers comparable.
 ## What is deliberately not controlled for
 
 The arms do not see identical bytes of *prompt*: DALE sees handle metadata, the
-baseline sees every row, this arm sees file paths plus a column schema. That is
-the comparison, not a flaw in it — each arm is given what its own architecture
-needs. What is held identical is the task text, the underlying data, and the
-ground truth.
+baseline sees every row, this arm sees file paths, a column schema, and three
+sample rows per file. That is the comparison, not a flaw in it — each arm is
+given what its own architecture needs. What is held identical is the task text,
+the underlying data, and the ground truth.
+
+**The three sample rows are there to remove a handicap, not to help the arm.**
+DALE's default configuration splices an auto-inspect `peek` block into every
+step, so it sees real values and therefore knows what the data looks like.
+Without a sample this arm knew column *names* only, and had to guess formats.
+Measured: every uc4 crash was `int()` applied to an employee id, because the
+model had no way to know ids are spelled `E001` rather than `1`. Comparing an
+arm that can see the data's shape against one that must guess it measures the
+prompt, not the architecture. Three rows matches DALE's auto-inspect exactly.
 """
 
 from __future__ import annotations
@@ -45,7 +54,7 @@ from __future__ import annotations
 import csv
 import json
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -58,12 +67,40 @@ from eval.use_cases import EXPECTED_ANSWERS, USE_CASES
 #: Prose because the model is writing a *program* that must produce this, not
 #: filling in a structured output — a schema would invite it to emit the schema.
 _ANSWER_SHAPES = {
-    "id_set": '{"ids": ["<identifier>", ...]}',
-    "ordered_pairs": '{"pairs": [{"id": "<identifier>", "value": <number>}, ...]}   '
-    "(order matters)",
-    "counts": '{"counts": [{"id": "<identifier>", "count": <integer>}, ...]}',
-    "mapping": '{"entries": [{"id": "<identifier>", "key": "<key>", "value": "<value>"}, ...]}',
+    "id_set": (
+        '{"ids": ["<identifier>", ...]}\n'
+        "  Every identifier the task asks for, and no others."
+    ),
+    "ordered_pairs": (
+        '{"pairs": [{"id": "<identifier>", "value": <number>}, ...]}\n'
+        "  Identifier/number pairs, in the order the task asks for. Order is part of the "
+        "answer."
+    ),
+    "counts": (
+        '{"counts": [{"id": "<identifier>", "count": <integer>}, ...]}\n'
+        "  One entry per identifier the task asks about, with its count."
+    ),
+    "mapping": (
+        '{"entries": [{"id": "<identifier>", "key": "<key>", "value": "<value>"}, ...]}\n'
+        "  One entry per (identifier, key, value) the task asks for. `id` must be the "
+        "identifier the task is about (for example the entity whose results are being "
+        "reported), `key` the attribute, and `value` its value. Do not invent row numbers "
+        "or composite keys: several entries may share the same `id`."
+    ),
 }
+
+# These descriptions are deliberately the ones eval/baseline.py already attaches
+# to the same fields as pydantic `Field(description=...)`. The baseline arm gets
+# them for free, because its answer is a structured output and the schema
+# travels with the request; this arm is writing a *program*, so the contract has
+# to be stated in prose or it is not stated at all.
+#
+# Leaving them out is not neutral, it is a handicap. Measured: uc4 scored 1/10
+# with the bare shapes, and inspecting the saved programs showed seven of the
+# nine failures had computed the permissions *correctly* and merely put a row
+# number or an "E002:prod_database" composite in `id`. That is this module
+# under-specifying the contract, scored as the model getting the answer wrong,
+# in the direction that flatters DALE.
 
 # These key names are the field names of eval.baseline.OUTPUT_TYPES, and they
 # have to match exactly: the program's JSON is validated against those models.
@@ -74,6 +111,12 @@ _ANSWER_SHAPES = {
 # it silently.
 
 
+#: Sample rows shown per file. Three, to match exactly what DALE's
+#: `peek_at_every_step` auto-inspect block splices into its prompt — see the
+#: sample_rows docstring on why this number is not a free parameter.
+_SAMPLE_ROWS = 3
+
+
 @dataclass(frozen=True)
 class Fixture:
     """The data as the code arm sees it: real CSV files on disk."""
@@ -82,12 +125,16 @@ class Fixture:
     files: dict[str, Path]
     columns: dict[str, list[str]]
     rows: dict[str, int]
+    samples: dict[str, list[dict]] = field(default_factory=dict)
 
     def schema_block(self) -> str:
         lines = []
         for name in sorted(self.files):
             cols = ", ".join(self.columns[name])
             lines.append(f"  {self.files[name].name} ({self.rows[name]} rows): {cols}")
+            for row in self.samples.get(name, []):
+                rendered = ", ".join(f"{k}={v!r}" for k, v in row.items())
+                lines.append(f"      {rendered}")
         return "\n".join(lines)
 
 
@@ -112,6 +159,7 @@ def dump_fixture(use_case: str, out_dir: Path) -> Fixture:
     files: dict[str, Path] = {}
     columns: dict[str, list[str]] = {}
     rows: dict[str, int] = {}
+    samples: dict[str, list[dict]] = {}
 
     for meta in registry.list_handles():
         value = registry.materialize(meta.name)
@@ -150,8 +198,13 @@ def dump_fixture(use_case: str, out_dir: Path) -> Fixture:
         files[meta.name] = path
         columns[meta.name] = fields
         rows[meta.name] = len(value)
+        samples[meta.name] = [
+            {k: row.get(k) for k in fields} for row in value[:_SAMPLE_ROWS]
+        ]
 
-    return Fixture(directory=out_dir, files=files, columns=columns, rows=rows)
+    return Fixture(
+        directory=out_dir, files=files, columns=columns, rows=rows, samples=samples
+    )
 
 
 _SYSTEM_PROMPT = (
@@ -171,7 +224,8 @@ def build_prompt(use_case: str, fixture: Fixture, kind: str) -> str:
     shape = _ANSWER_SHAPES[kind]
     return (
         "Write a complete Python program using pandas that answers the task below.\n\n"
-        "The CSV files are in your current working directory:\n"
+        "The CSV files are in your current working directory, with the first few rows of "
+        "each shown so the data's format is visible:\n"
         f"{fixture.schema_block()}\n\n"
         "## Task\n"
         f"{task}\n\n"

@@ -130,6 +130,42 @@ def test_the_prompt_names_every_file_and_its_columns(use_case, tmp_path):
             assert column in prompt
 
 
+@pytest.mark.parametrize("use_case", _SMALL_USE_CASES)
+def test_the_prompt_shows_sample_rows_so_data_formats_are_visible(use_case, tmp_path):
+    """Removes a handicap rather than granting an advantage.
+
+    DALE's default configuration splices an auto-inspect peek into every step,
+    so it sees real values. Without a sample this arm saw column names only and
+    had to guess formats — every uc4 crash was `int()` applied to an employee
+    id, because nothing told the model ids are spelled `E001` and not `1`.
+    Comparing an arm that can see the data against one that must guess measures
+    the prompt, not the architecture."""
+    fixture = dump_fixture(use_case, tmp_path / use_case)
+    prompt = build_prompt(use_case, fixture, EXPECTED_ANSWERS[use_case]().kind)
+    registry = fresh_registry(use_case)
+
+    for meta in registry.list_handles():
+        first = registry.materialize(meta.name)[0]
+        assert fixture.samples[meta.name], f"{meta.name} has no sample rows"
+        # A real value from the first row must be visible, so the model can see
+        # the format rather than infer it from the column name.
+        sample_value = next(
+            (v for v in first.values() if isinstance(v, str) and v), None
+        )
+        if sample_value is not None:
+            assert sample_value in prompt
+
+
+def test_the_sample_is_a_sample_not_the_dataset(tmp_path):
+    """The baseline arm's whole premise is every row in the prompt. If this arm
+    got the same it would be that arm under another name, and the token
+    comparison would collapse."""
+    fixture = dump_fixture("uc3", tmp_path / "uc3")
+    for name, rows in fixture.rows.items():
+        if rows > 3:
+            assert len(fixture.samples[name]) == 3
+
+
 def test_every_answer_kind_has_a_shape_the_prompt_can_describe():
     """A kind with no shape entry would produce a prompt that asks for nothing
     in particular, and an arm graded on output it was never told to produce."""
