@@ -80,7 +80,30 @@ def main() -> None:
         metavar="N",
         help="cap model requests per trial (pydantic-ai's own default is 50)",
     )
+    parser.add_argument(
+        "--rows",
+        type=int,
+        default=None,
+        metavar="N",
+        help="row count for uc3_large, equivalent to setting $DALE_SCALE_ROWS. A flag "
+        "rather than an environment-variable prefix because `VAR=x cmd` is not statically "
+        "analyzable and prompts for permission on every invocation. `scale_rows()` reads "
+        "the variable at call time, which is what makes setting it here work. Mirrors the "
+        "same flag on eval/run_baseline.py so the two arms of the scaling curve are driven "
+        "the same way.",
+    )
     args = parser.parse_args()
+
+    if args.rows is not None:
+        import os
+
+        from eval.use_cases import SCALE_ROWS_ENV
+
+        # Floor matches scale_rows' own, so an out-of-range value is refused
+        # here with a clear message rather than from inside fixture generation.
+        if args.rows < 100:
+            parser.error("--rows must be at least 100 (scale_rows' own floor)")
+        os.environ[SCALE_ROWS_ENV] = str(args.rows)
 
     setup, task, checker = USE_CASES[args.use_case]
     # `is not None`, not truthiness: `--max-requests 0` is a real thing to type
