@@ -7,6 +7,8 @@ See DESIGN.md Section 3.2.
 
 from __future__ import annotations
 
+import math
+from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal
 from typing import Any, Literal, Union
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -238,33 +240,56 @@ class ComputedField(BaseModel):
     model_config = ConfigDict(extra="forbid", populate_by_name=True)
 
     as_: str = Field(alias="as")
-    op: Literal["add", "subtract", "multiply", "divide", "round"]
+    op: Literal["add", "subtract", "multiply", "divide", "round", "floor", "ceil"]
     left: ValueRef
     right: ValueRef
+
+
+_ROUNDING_OPS = frozenset({"round", "floor", "ceil"})
 
 
 def _is_number(value: Any) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool)
 
 
-def _round(value: Any, places: Any, computed: ComputedField) -> Any:
-    """`round` reuses the binary form: left is the value, right the number of
-    decimal places. Python's round, which is also what pandas' Series.round
-    does: an exact tie goes to the even digit (2.5 -> 2), and a float that
-    only looks like a tie in decimal rounds by its binary value. Booleans are
-    refused even though Python would accept them as 0 and 1."""
+def _check_rounding_operands(value: Any, places: Any, computed: ComputedField) -> None:
+    """The three rounding operators reuse the binary form: left is the value,
+    right the number of decimal places (negative rounds to tens, hundreds...).
+    Booleans are refused even though Python would accept them as 0 and 1."""
     if not _is_number(value):
         raise TypeMismatchError(
-            f"cannot round {computed.as_!r}: the value is a {type(value).__name__}, not a number",
-            details={"as": computed.as_, "op": "round"},
+            f"cannot {computed.op} {computed.as_!r}: the value is a "
+            f"{type(value).__name__}, not a number",
+            details={"as": computed.as_, "op": computed.op},
         )
     if not isinstance(places, int) or isinstance(places, bool):
         raise TypeMismatchError(
-            f"cannot round {computed.as_!r}: decimal places must be an integer constant, "
-            f"got a {type(places).__name__}",
-            details={"as": computed.as_, "op": "round"},
+            f"cannot {computed.op} {computed.as_!r}: decimal places must be an integer "
+            f"constant, got a {type(places).__name__}",
+            details={"as": computed.as_, "op": computed.op},
         )
+
+
+def _round(value: Any, places: int) -> Any:
+    """Python's round, which is also what pandas' Series.round does: an exact
+    tie goes to the even digit (2.5 -> 2), and a float that only looks like a
+    tie in decimal rounds by its binary value."""
     return round(value, places)
+
+
+def _floor_or_ceil(value: Any, places: int, op: str) -> Any:
+    """Round down (floor) or up (ceil) to `places` decimal places; with places
+    <= 0 the result is an int, as math.floor gives. Computed in Decimal from
+    the number as written (its shortest repr), because the float route is
+    wrong at the boundary: 2.3 * 10 is 22.999... in binary, so a naive
+    floor(2.3, 1) gives 2.2. NaN and infinities pass through unchanged."""
+    if isinstance(value, float) and not math.isfinite(value):
+        return value
+    exact = Decimal(repr(value)) if isinstance(value, float) else Decimal(value)
+    step = Decimal(1).scaleb(-places)  # 10 ** -places, exactly
+    mode = ROUND_FLOOR if op == "floor" else ROUND_CEILING
+    result = (exact / step).to_integral_value(rounding=mode) * step
+    return int(result) if places <= 0 else float(result)
 
 
 def resolve_value_ref(record: dict[str, Any], ref: ValueRef) -> Any:
@@ -283,8 +308,11 @@ def apply_computed_field(record: dict[str, Any], computed: ComputedField) -> Any
             details={"as": computed.as_, "op": computed.op},
         )
 
-    if computed.op == "round":
-        return _round(left, right, computed)
+    if computed.op in _ROUNDING_OPS:
+        _check_rounding_operands(left, right, computed)
+        if computed.op == "round":
+            return _round(left, right)
+        return _floor_or_ceil(left, right, computed.op)
 
     try:
         if computed.op == "add":

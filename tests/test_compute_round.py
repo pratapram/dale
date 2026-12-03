@@ -108,6 +108,64 @@ def test_places_must_be_an_integer(registry, places):
         _round(registry, h.name, places)
 
 
+def _op(registry, handle, op, places, *, field="x", as_="r"):
+    out = call_operation(
+        registry,
+        "compute_field",
+        {
+            "handle": handle,
+            "as": as_,
+            "op": op,
+            "left": {"field": field},
+            "right": {"const": places},
+            "name": _name(),
+            "description": "d",
+        },
+    )
+    return [r[as_] for r in registry.get(out.handle.name)]
+
+
+@pytest.mark.parametrize(
+    ("value", "places", "floor", "ceil"),
+    [
+        (2.7, 0, 2, 3),
+        (-2.5, 0, -3, -2),
+        (3.0, 0, 3, 3),
+        (7, 0, 7, 7),
+        (2.3, 1, 2.3, 2.3),  # the float route gives floor 2.2: 2.3 * 10 = 22.999...
+        (2.37, 1, 2.3, 2.4),
+        (-2.37, 1, -2.4, -2.3),
+        (1987, -1, 1980, 1990),  # a year to its decade
+        (1980, -1, 1980, 1980),
+        (1234.5, -2, 1200, 1300),
+    ],
+)
+def test_floor_and_ceil(registry, value, places, floor, ceil):
+    h = _load(registry, [{"x": value}])
+    got_floor = _op(registry, h.name, "floor", places)[0]
+    got_ceil = _op(registry, h.name, "ceil", places)[0]
+    assert got_floor == floor and got_ceil == ceil
+    # An int at 0 or fewer places, like math.floor; a float otherwise.
+    expected_type = int if places <= 0 else float
+    assert type(got_floor) is expected_type and type(got_ceil) is expected_type
+
+
+def test_floor_and_ceil_pass_nan_and_infinity_through(registry):
+    h = _load(registry, [{"x": float("nan")}, {"x": float("inf")}, {"x": float("-inf")}])
+    floors = _op(registry, h.name, "floor", 0)
+    assert math.isnan(floors[0]) and floors[1:] == [float("inf"), float("-inf")]
+
+
+@pytest.mark.parametrize("op", ["floor", "ceil"])
+def test_floor_and_ceil_refuse_what_round_refuses(registry, op):
+    h = _load(registry, [{"x": "3.5"}])
+    with pytest.raises(TypeMismatchError):
+        _op(registry, h.name, op, 0)
+    h2 = _load(registry, [{"x": 3.5}])
+    with pytest.raises(TypeMismatchError):
+        _op(registry, h2.name, op, 0.5)
+
+
 def test_round_is_a_listed_operator_and_others_are_not(registry):
     h = _load(registry, [{"x": 1.5}])
     with pytest.raises(InvalidParamsError):

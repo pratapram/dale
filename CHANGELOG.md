@@ -33,15 +33,20 @@ InfiAgent-DABench this was the main reason for declines (issue #35).
 - **`select_fields`** keeps the named fields of every record, optionally renaming them, so an
   answer can carry the name a task asks for.
 
-- **`compute_field` gains `round`**: `left` is the value, `right` the number of decimal places.
-  Python's rounding, the same as pandas: an exact tie goes to the even digit (2.5 becomes 2).
+- **`compute_field` gains `round`, `floor` and `ceil`**: `left` is the value, `right` the number
+  of decimal places; a negative number rounds to tens, hundreds and so on, so `floor` with `-1`
+  turns a year into its decade. `round` is Python's rounding, the same as pandas: an exact tie
+  goes to the even digit (2.5 becomes 2). `floor` and `ceil` work from the number as written, so
+  `floor(2.3, 1)` is 2.3 (the float shortcut gives 2.2), and return an integer at 0 or fewer
+  places.
   With `as` naming the field being rounded, it replaces it, so an `aggregate` result can be
   rounded in place. Added because the model computed a mean and then declined, having no way to
   round it to the two decimal places the question asked for.
 
 **`aggregate` and `select_fields` are added to `CORE_OPERATIONS`**, so `build_agent(...)` with no
-`operations=` now offers 11 operations instead of 9. With `round` and the added statistics, the
-`run_plan` schema every default request carries grows from 11,300 to 14,350 characters, about 27%
+`operations=` now offers 11 operations instead of 9. With the rounding operators and the added
+statistics, the `run_plan` schema every default request carries grows from 11,300 to 14,441
+characters, about 28%
 (`scripts/measure_run_plan_schema.py`). Pass an explicit `operations=` list to keep the old action
 space.
 

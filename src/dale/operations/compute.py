@@ -15,7 +15,7 @@ class ComputeFieldParams(BaseModel):
 
     handle: str
     as_: str = Field(alias="as")
-    op: Literal["add", "subtract", "multiply", "divide", "round"]
+    op: Literal["add", "subtract", "multiply", "divide", "round", "floor", "ceil"]
     left: ValueRef
     right: ValueRef
     name: str
@@ -28,9 +28,10 @@ class ComputeFieldParams(BaseModel):
     io_signature="list → list",
     summary=(
         'Add a derived field (`add`/`subtract`/`multiply`/`divide` over '
-        'fields or constants, or `round` a value to `right` decimal places, '
-        'ties to even as in Python and pandas). With `as` set to an existing '
-        'field, replaces it'
+        'fields or constants, or `round`/`floor`/`ceil` a value to `right` '
+        'decimal places, negative for tens and hundreds; `round` sends ties to '
+        'even as in Python and pandas). With `as` set to an existing field, '
+        'replaces it'
     ),
     bounded_by_input=True,
     creates_handle=True,
@@ -38,8 +39,9 @@ class ComputeFieldParams(BaseModel):
 def compute_field(registry: DataRegistry, params: ComputeFieldParams) -> OperationOutput:
     """Add a derived field to every record in a list handle, computed from
     two operands (each a field reference or a constant) and an arithmetic
-    operator. For round, left is the value and right the number of decimal
-    places (an integer). Returns a new list handle with the field added, or
+    operator. For round, floor and ceil, left is the value and right the
+    number of decimal places (an integer; -1 rounds to tens, e.g. a year to
+    its decade with floor). Returns a new list handle with the field added, or
     replaced if `as` names an existing field."""
     meta = registry.meta(params.handle)
     if meta.type != "list":

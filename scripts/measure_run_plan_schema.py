@@ -17,8 +17,8 @@ from dale.agent.log import ActionLog
 from dale.agent.tools import ALL_OPERATIONS, CORE_OPERATIONS, build_tools
 
 #: The core set without aggregate and select_fields. Not the exact pre-#35
-#: schema: #35 also added `round` to compute_field, which is in this set, so
-#: this row runs about 130 chars above the 11,300 measured before any #35 change.
+#: schema: #35 also added round/floor/ceil to compute_field, which is in this
+#: set, so this row runs above the 11,300 measured before any #35 change.
 CORE_WITHOUT_NEW_OPS = tuple(
     n for n in CORE_OPERATIONS if n not in {"aggregate", "select_fields"}
 )
