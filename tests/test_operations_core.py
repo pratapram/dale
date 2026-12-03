@@ -2274,6 +2274,7 @@ def test_release_handle(registry):
 
 _BUILTIN_OPERATIONS = frozenset(
     {
+        "aggregate",
         "compute_field",
         "describe",
         "dict_diff",
@@ -2289,6 +2290,7 @@ _BUILTIN_OPERATIONS = frozenset(
         "peek",
         "reduce_by",
         "release_handle",
+        "select_fields",
         "sort_by",
         "window_flag",
     }
@@ -2311,7 +2313,7 @@ def test_list_operations_publishes_exactly_the_builtin_catalog():
     tests happened to run first."""
     published = {name for name in dale.list_operations() if not name.startswith("_")}
     assert published == _BUILTIN_OPERATIONS
-    assert len(_BUILTIN_OPERATIONS) == 17
+    assert len(_BUILTIN_OPERATIONS) == 19
     assert dale.list_operations() == sorted(dale.list_operations())
 
 

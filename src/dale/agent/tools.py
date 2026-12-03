@@ -39,12 +39,15 @@ CORE_OPERATIONS: tuple[str, ...] = (
     "compute_field",
     "peek",
     "describe",
+    "aggregate",
+    "select_fields",
     "release_handle",
 )
 """The operations offered when a caller names none — DALE's default action
-space, and roughly half the schema of the full catalog (10,591 vs 20,752
-chars, measured; the `run_plan` schema is ~78% of a request body, so this is
-the largest token lever a deployment has).
+space, and a little over half the schema of the full catalog (13,904 vs
+24,065 chars, measured with `scripts/measure_run_plan_schema.py`; the
+`run_plan` schema is ~78% of a request body, so this is the largest token
+lever a deployment has).
 
 Chosen from measured use, not intuition: across 245 trial runs of the four
 evaluation use cases, `release_handle` was the only operation all four
@@ -52,6 +55,13 @@ touched, and `filter_where`/`index_by`/`join_lookup`/`sort_by` appeared in
 three of four. Everything here appeared in at least two; everything left out
 appeared in at most one, or (the loaders) only because those fixtures load
 data invoker-side before the model runs.
+
+`aggregate` and `select_fields` were added later (issue #35) for a different
+reason, and the measurement above does not cover them. They are how a computed
+statistic, or a field under the name a task asks for, becomes a handle; without
+them the default agent can compute an answer it cannot return, and `DaleResult`
+accepts only a handle. They grow the default schema from 11,300 to 13,904
+chars, about 23%.
 
 Deliberately excludes the loaders. A deployment whose model ingests its own
 files passes them explicitly — `load_csv` is also the operation with the

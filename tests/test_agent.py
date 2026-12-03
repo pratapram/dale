@@ -2824,3 +2824,64 @@ def test_a_blocked_run_is_reported_as_a_failed_run(registry):
     # The result is still attached -- a caller wanting the structured reason
     # should not have to parse it back out of the error string.
     assert outcome.result.output.code == "OPERATION_UNAVAILABLE"
+
+
+# --- aggregate / select_fields through run_plan (issue #35) ------------------
+
+
+def test_aggregate_and_select_fields_round_trip_from_model_json(registry):
+    """Both operations take a nested `"as"` key, aliased to `as_` in Python.
+    Parsed from the JSON text a model actually sends, not from Python dicts,
+    so a change to the alias or to how run_plan forwards nested params fails
+    here rather than as a silent decline on a benchmark run."""
+    handle = registry.create(
+        "list",
+        [{"Country": "Switzerland", "Score": 7.5}, {"Country": "Iceland", "Score": 6.5}],
+        name="happiness",
+        description="d",
+        created_by="fixture",
+    )
+    tool, params_model = _run_plan()
+    request = json.dumps(
+        {
+            "steps": [
+                {
+                    "operation": "aggregate",
+                    "handle": handle.name,
+                    "metrics": [{"as": "mean_score", "field": "Score", "stat": "mean"}],
+                    "intent": "mean score",
+                    "name": "answer",
+                    "description": "d",
+                },
+                {
+                    "operation": "select_fields",
+                    "handle": handle.name,
+                    "fields": [{"field": "Country", "as": "country"}],
+                    "intent": "label",
+                    "name": "labelled",
+                    "description": "d",
+                },
+            ]
+        }
+    )
+    outer = tool.function(FakeCtx(registry), params_model.model_validate_json(request))
+    assert outer["status"] == "ok", outer
+    assert registry.get("answer") == [{"mean_score": 7.0}]
+    assert registry.get("labelled") == [{"country": "Switzerland"}, {"country": "Iceland"}]
+
+
+def test_the_published_schema_names_the_alias_and_forbids_unknown_keys():
+    """What the model is shown: `as`, never the Python name `as_`, and
+    additionalProperties false so a misspelled key is refused, not dropped."""
+    tool, _ = _run_plan()
+    defs = _published(tool)["$defs"]
+    metric, pick = defs["Metric"], defs["FieldPick"]
+    assert set(metric["required"]) == {"as", "field", "stat"}
+    assert "as" in pick["properties"] and "as_" not in pick["properties"]
+    assert metric["additionalProperties"] is False
+    assert pick["additionalProperties"] is False
+
+
+def test_both_operations_are_in_the_default_action_space():
+    tool, _ = _run_plan()
+    assert {"aggregate", "select_fields"} <= set(_step_mapping(tool))

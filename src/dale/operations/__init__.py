@@ -4,6 +4,7 @@ own register_operation call would use later — no separate
 'built-in' code path."""
 
 from dale.operations import (  # noqa: F401
+    aggregate,
     compute,
     diff,
     export,
@@ -16,6 +17,7 @@ from dale.operations import (  # noqa: F401
     join,
     lifecycle,
     reduce,
+    select,
     sort,
     window,
 )

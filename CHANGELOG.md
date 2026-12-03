@@ -1,5 +1,37 @@
 # Changelog
 
+## Unreleased
+
+### `aggregate` and `select_fields`: return a computed answer as a handle
+
+`DaleResult` accepts only a handle, but `describe` returns its statistics to the model as a tool
+payload. So the agent could compute a mean, read it, and still have no way to return it. On
+InfiAgent-DABench this was the main reason for declines (issue #35).
+
+- **`aggregate`** computes `count`/`min`/`max`/`mean`/`null_rate` into a new list handle, under
+  field names the model chooses: one record for the whole list, or one per group with `group_by`.
+
+  ```python
+  call_operation(reg, "aggregate", {
+      "handle": "titanic",
+      "metrics": [{"as": "mean_fare", "field": "Fare", "stat": "mean"}],
+      "group_by": ["Pclass"], "name": "fare_by_class", "description": "...",
+  })
+  # -> [{"Pclass": 3, "mean_fare": 13.68}, {"Pclass": 1, "mean_fare": 84.15}, ...]
+  ```
+
+  It avoids three silent-wrong paths in `describe`: a float NaN counts as missing (as in pandas), a
+  non-numeric value under `min`/`max`/`mean` is an error, and a dict handle (such as `group_by`'s
+  output) is refused instead of being flattened into a global statistic.
+
+- **`select_fields`** keeps the named fields of every record, optionally renaming them, so an
+  answer can carry the name a task asks for.
+
+**Both are added to `CORE_OPERATIONS`**, so `build_agent(...)` with no `operations=` now offers 11
+operations instead of 9, and the `run_plan` schema every default request carries grows from
+11,300 to 13,904 characters, about 23% (`scripts/measure_run_plan_schema.py`). Pass an explicit
+`operations=` list to keep the old action space.
+
 ## Unreleased — breaking
 
 ### `DaleResult` gains `status`/`code`, so a run can report that it is blocked
