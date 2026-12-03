@@ -18,6 +18,27 @@ offers 11 operations instead of 9. **Nothing else changes**: same model id
 `DELIVERABLE` instruction, same N=3. The statistics are deliberately only those `describe` already
 computes, so this run measures the effect of being able to return a value, not of new statistics.
 
+> **Amended after the smoke test: `compute_field` gains `round`.** The smoke test (tasks 0, 6 and
+> 114, two runs each, `runs/strict_v2_smoke.json` and `runs/strict_v2_smoke2.json`) showed the
+> model computing task 0's mean with `aggregate` and then declining, both times, with the note
+> "the available operations have no rounding or formatting capability to produce the required
+> two-decimal value in a result handle". Task 6 gave the same reason. The grader already compares
+> at the stated precision, so an unrounded value would have passed, but the model cannot know
+> that, and rounding is a real capability a user asking for two decimals expects.
+>
+> So the change is made to the catalog, not to the task text, and recorded here because it was
+> made after observing results. Consequences:
+>
+> - The predictions below are **unchanged**. They were set for "the model can return a value",
+>   and rounding is part of what returning a value turned out to require.
+> - Tasks 0, 6 and 114 are no longer evidence for anything. Their outcomes are reported but do
+>   not count toward confirming C1 to C7 or the named-task predictions.
+> - Any other rounding-related decline in the full run is a finding about this fix, not about
+>   `aggregate`.
+>
+> Smoke results before the fix: task 0 declined 2/2, task 6 declined 2/2, task 114 correct 1/2
+> (the other run renamed the handle instead of the field: `unlabelled-answer`).
+
 ## Baseline: catalog v1, strict arm, N=3
 
 From `runs/strict_n3_terra.json` (PROVENANCE Part 4).

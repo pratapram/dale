@@ -238,9 +238,33 @@ class ComputedField(BaseModel):
     model_config = ConfigDict(extra="forbid", populate_by_name=True)
 
     as_: str = Field(alias="as")
-    op: Literal["add", "subtract", "multiply", "divide"]
+    op: Literal["add", "subtract", "multiply", "divide", "round"]
     left: ValueRef
     right: ValueRef
+
+
+def _is_number(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _round(value: Any, places: Any, computed: ComputedField) -> Any:
+    """`round` reuses the binary form: left is the value, right the number of
+    decimal places. Python's round, which is also what pandas' Series.round
+    does: an exact tie goes to the even digit (2.5 -> 2), and a float that
+    only looks like a tie in decimal rounds by its binary value. Booleans are
+    refused even though Python would accept them as 0 and 1."""
+    if not _is_number(value):
+        raise TypeMismatchError(
+            f"cannot round {computed.as_!r}: the value is a {type(value).__name__}, not a number",
+            details={"as": computed.as_, "op": "round"},
+        )
+    if not isinstance(places, int) or isinstance(places, bool):
+        raise TypeMismatchError(
+            f"cannot round {computed.as_!r}: decimal places must be an integer constant, "
+            f"got a {type(places).__name__}",
+            details={"as": computed.as_, "op": "round"},
+        )
+    return round(value, places)
 
 
 def resolve_value_ref(record: dict[str, Any], ref: ValueRef) -> Any:
@@ -258,6 +282,9 @@ def apply_computed_field(record: dict[str, Any], computed: ComputedField) -> Any
             f"cannot compute {computed.as_!r}: operand is missing/None",
             details={"as": computed.as_, "op": computed.op},
         )
+
+    if computed.op == "round":
+        return _round(left, right, computed)
 
     try:
         if computed.op == "add":

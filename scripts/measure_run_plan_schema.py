@@ -16,8 +16,12 @@ import dale
 from dale.agent.log import ActionLog
 from dale.agent.tools import ALL_OPERATIONS, CORE_OPERATIONS, build_tools
 
-#: The core set before issue #35 added aggregate and select_fields.
-CORE_BEFORE_35 = tuple(n for n in CORE_OPERATIONS if n not in {"aggregate", "select_fields"})
+#: The core set without aggregate and select_fields. Not the exact pre-#35
+#: schema: #35 also added `round` to compute_field, which is in this set, so
+#: this row runs about 130 chars above the 11,300 measured before any #35 change.
+CORE_WITHOUT_NEW_OPS = tuple(
+    n for n in CORE_OPERATIONS if n not in {"aggregate", "select_fields"}
+)
 
 
 def schema_chars(operations) -> int:
@@ -27,7 +31,7 @@ def schema_chars(operations) -> int:
 
 def main() -> None:
     rows = [
-        (f"core before #35 ({len(CORE_BEFORE_35)} ops)", CORE_BEFORE_35),
+        (f"core minus new ops ({len(CORE_WITHOUT_NEW_OPS)} ops)", CORE_WITHOUT_NEW_OPS),
         (f"core now ({len(CORE_OPERATIONS)} ops)", CORE_OPERATIONS),
         (f"all ({len(dale.list_operations())} ops)", ALL_OPERATIONS),
     ]

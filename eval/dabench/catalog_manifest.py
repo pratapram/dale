@@ -43,9 +43,10 @@ DESCRIBE_CONTRACT = {
 #: decide many classifications on their own.
 GRAMMAR_NOTES = {
     "arithmetic": "compute_field is the only arithmetic. One binary op per call, "
-    "chosen from add/subtract/multiply/divide, over exactly two operands, each "
-    "either a field of the record or a literal constant. No parentheses, no unary "
-    "functions (abs, log, round, sqrt), no aggregate inside an expression, no "
+    "chosen from add/subtract/multiply/divide/round, over exactly two operands, each "
+    "either a field of the record or a literal constant (for round, the second is "
+    "the number of decimal places). No parentheses, no other unary functions (abs, "
+    "log, sqrt), no aggregate inside an expression, no "
     "conditional/CASE/if-else, no coalesce.",
     "predicates": "filter_where comparisons are ==, !=, <, <=, >, >=, in, not_in, "
     "starts_with, ends_with, contains, is_null, is_not_null, combined with and/or/not. "
