@@ -15,3 +15,10 @@ build/
 # Working journals and session notes — never published. See README's Docs
 # section for the design docs that ARE public.
 notes/
+
+# Paper, poster and generated material: drafts, reviews and PDFs, kept local.
+/submissions/
+/poster/
+/images/
+/Claude outputs/
+/tmp/
