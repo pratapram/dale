@@ -38,6 +38,14 @@ computes, so this run measures the effect of being able to return a value, not o
 >
 > Smoke results before the fix: task 0 declined 2/2, task 6 declined 2/2, task 114 correct 1/2
 > (the other run renamed the handle instead of the field: `unlabelled-answer`).
+>
+> Smoke result after the fix (`runs/strict_v2_smoke3_round.json`, one run each): task 0 correct
+> in 3 calls (`aggregate`, `compute_field` round, `select_fields`); task 114 `unlabelled-answer`
+> again; **task 6 correct**, which shows the task-6 rationale below is wrong. "One handle cannot
+> hold four separately filtered results" is false: the model filtered each age band, gave each
+> one-record aggregate a constant key with `compute_field`, and merged the four with
+> `index_by` + `join_lookup`. All host-side, so legitimate, but 27 operation calls. The
+> prediction is left as written, since tasks 0, 6 and 114 no longer count.
 
 ## Baseline: catalog v1, strict arm, N=3
 
