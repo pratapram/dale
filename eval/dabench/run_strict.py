@@ -191,6 +191,7 @@ def run_one(task, directory: Path, *, model: str, usage_limits=None) -> dict:
     handle = None
     status = "ok"
     blocked_code = None
+    note = None
     tiers: list[str] = []
     fields: list[dict] = []
 
@@ -225,6 +226,7 @@ def run_one(task, directory: Path, *, model: str, usage_limits=None) -> dict:
         status = out.status
         blocked_code = out.code
         handle = out.handle
+        note = out.note
 
         result = grade_strict(task, registry, handle, status=status, blocked_code=blocked_code)
         outcome = result.outcome
@@ -267,6 +269,12 @@ def run_one(task, directory: Path, *, model: str, usage_limits=None) -> dict:
         "input_tokens": usage.input_tokens or 0,
         "output_tokens": usage.output_tokens or 0,
         "operation_calls": len(action_log.entries),
+        # Recorded, never graded (the grading rule reads only the handle). Added
+        # for catalog v2: the decline reason, and whether aggregate/select_fields
+        # carried an answer (predictions C7, VF3), were not recoverable from v1's
+        # records. Adding fields changes no outcome, so v1 and v2 stay comparable.
+        "note": note,
+        "operations": [entry.operation for entry in action_log.entries],
     }
 
 
