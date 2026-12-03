@@ -44,8 +44,8 @@ CORE_OPERATIONS: tuple[str, ...] = (
     "release_handle",
 )
 """The operations offered when a caller names none — DALE's default action
-space, and a little over half the schema of the full catalog (14,036 vs
-24,197 chars, measured with `scripts/measure_run_plan_schema.py`; the
+space, and a little over half the schema of the full catalog (14,350 vs
+24,511 chars, measured with `scripts/measure_run_plan_schema.py`; the
 `run_plan` schema is ~78% of a request body, so this is the largest token
 lever a deployment has).
 
@@ -60,8 +60,9 @@ data invoker-side before the model runs.
 reason, and the measurement above does not cover them. They are how a computed
 statistic, or a field under the name a task asks for, becomes a handle; without
 them the default agent can compute an answer it cannot return, and `DaleResult`
-accepts only a handle. With compute_field's `round`, also from #35, the
-default schema grew from 11,300 to 14,036 chars, about 24%.
+accepts only a handle. With compute_field's `round` and aggregate's
+added statistics, also from #35, the default schema grew from 11,300 to
+14,350 chars, about 27%.
 
 Deliberately excludes the loaders. A deployment whose model ingests its own
 files passes them explicitly — `load_csv` is also the operation with the

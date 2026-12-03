@@ -197,7 +197,7 @@ def test_repeated_output_names_are_refused(registry, metrics, group_by):
 def test_unknown_stat_is_refused(registry):
     h = _load(registry, PASSENGERS)
     with pytest.raises(InvalidParamsError):
-        _aggregate(registry, h.name, [{"as": "s", "field": "Fare", "stat": "median"}])
+        _aggregate(registry, h.name, [{"as": "s", "field": "Fare", "stat": "mode"}])
 
 
 def test_no_metrics_is_refused(registry):

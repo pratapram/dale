@@ -24,6 +24,12 @@ InfiAgent-DABench this was the main reason for declines (issue #35).
   non-numeric value under `min`/`max`/`mean` is an error, and a dict handle (such as `group_by`'s
   output) is refused instead of being flattened into a global statistic.
 
+- **`aggregate` also computes `sum`, `std`, `var`, `median` and `quantile`** (with `q` from 0 to
+  1), each defined as pandas defines it: `std` and `var` are sample statistics (dividing by N−1,
+  where numpy's default divides by N), and `quantile` interpolates linearly. Where pandas gives
+  NaN (the std of one value, the median of none) the result is null; the sum of no values is 0.
+  Tested against pandas directly.
+
 - **`select_fields`** keeps the named fields of every record, optionally renaming them, so an
   answer can carry the name a task asks for.
 
@@ -34,8 +40,8 @@ InfiAgent-DABench this was the main reason for declines (issue #35).
   round it to the two decimal places the question asked for.
 
 **`aggregate` and `select_fields` are added to `CORE_OPERATIONS`**, so `build_agent(...)` with no
-`operations=` now offers 11 operations instead of 9. With `round`, the `run_plan` schema every
-default request carries grows from 11,300 to 14,036 characters, about 24%
+`operations=` now offers 11 operations instead of 9. With `round` and the added statistics, the
+`run_plan` schema every default request carries grows from 11,300 to 14,350 characters, about 27%
 (`scripts/measure_run_plan_schema.py`). Pass an explicit `operations=` list to keep the old action
 space.
 

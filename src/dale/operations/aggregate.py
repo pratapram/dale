@@ -23,16 +23,16 @@ from __future__ import annotations
 import math
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from dale.catalog import OperationOutput, operation
 from dale.errors import FieldNotFoundError, InvalidParamsError, TypeMismatchError
 from dale.keys import make_key
 from dale.registry import DataRegistry
 
-Stat = Literal["count", "min", "max", "mean", "null_rate"]
-
-_NUMERIC_STATS = frozenset({"min", "max", "mean"})
+Stat = Literal[
+    "count", "null_rate", "min", "max", "mean", "sum", "std", "var", "median", "quantile"
+]
 
 
 class Metric(BaseModel):
@@ -45,6 +45,17 @@ class Metric(BaseModel):
     )
     field: str
     stat: Stat
+    q: float | None = Field(
+        None, ge=0, le=1, description="For quantile only: 0.25, 0.5, 0.75, ..."
+    )
+
+    @model_validator(mode="after")
+    def _q_only_for_quantile(self) -> Metric:
+        if self.stat == "quantile" and self.q is None:
+            raise ValueError("stat 'quantile' needs q, a number from 0 to 1")
+        if self.stat != "quantile" and self.q is not None:
+            raise ValueError(f"q applies only to stat 'quantile', not {self.stat!r}")
+        return self
 
 
 class AggregateParams(BaseModel):
@@ -98,13 +109,44 @@ def _compute(records: list[dict], metric: Metric, handle: str) -> Any:
                 f"{metric.field!r} holds a {type(v).__name__}",
                 details={"field": metric.field, "handle": handle, "stat": metric.stat},
             )
-    if not present:
-        return None  # SQL semantics: the mean of no values is null, not an error
+    return _numeric_stat(present, metric)
+
+
+def _numeric_stat(values: list[float], metric: Metric) -> Any:
+    """Each statistic as pandas computes it, because DABench's labels came from
+    pandas and a user comparing against a notebook will expect the same. Where
+    pandas returns NaN (the mean of nothing, the std of one value) this returns
+    None: a null in a record, not a float that poisons later arithmetic."""
+    n = len(values)
+    if metric.stat == "sum":
+        # pandas: the sum of no values is 0. Exact for all-int input.
+        if all(isinstance(v, int) for v in values):
+            return sum(values)
+        return math.fsum(values)
+    if n == 0:
+        return None
     if metric.stat == "min":
-        return min(present)
+        return min(values)
     if metric.stat == "max":
-        return max(present)
-    return sum(present) / len(present)
+        return max(values)
+    if metric.stat == "mean":
+        return sum(values) / n  # the same expression as describe, so the two agree exactly
+    if metric.stat in ("std", "var"):
+        # Sample statistics (ddof=1), pandas' default; numpy's default is
+        # ddof=0, a different number. Two-pass, as pandas does.
+        if n < 2:
+            return None
+        mean = math.fsum(values) / n
+        var = math.fsum((v - mean) ** 2 for v in values) / (n - 1)
+        return var if metric.stat == "var" else math.sqrt(var)
+    ordered = sorted(values)
+    q = 0.5 if metric.stat == "median" else metric.q
+    # Linear interpolation between the two nearest ranks: pandas' default for
+    # quantile, and identical to the textbook median at q=0.5.
+    position = q * (n - 1)
+    low = math.floor(position)
+    high = min(low + 1, n - 1)
+    return ordered[low] + (ordered[high] - ordered[low]) * (position - low)
 
 
 @operation(
@@ -112,10 +154,11 @@ def _compute(records: list[dict], metric: Metric, handle: str) -> Any:
     AggregateParams,
     io_signature="list → list",
     summary=(
-        "Compute statistics (count/min/max/mean/null_rate) into a new list "
-        "handle under field names you choose: one record for the whole list, "
-        "or one per group with `group_by`. Unlike `describe`, the result is a "
-        "handle, so it can be returned as an answer"
+        "Compute statistics (count/null_rate/min/max/mean/sum/std/var/median/"
+        "quantile, as pandas defines them: sample std and var, linear "
+        "quantile) into a new list handle under field names you choose: one "
+        "record for the whole list, or one per group with `group_by`. Unlike "
+        "`describe`, the result is a handle, so it can be returned as an answer"
     ),
     bounded_by_input=True,
     creates_handle=True,
@@ -123,8 +166,9 @@ def _compute(records: list[dict], metric: Metric, handle: str) -> Any:
 def aggregate(registry: DataRegistry, params: AggregateParams) -> OperationOutput:
     """Compute statistics of fields into a new list handle. Each metric is
     {as, field, stat}: the output field name, the input field, and one of
-    count/min/max/mean/null_rate. Missing values and NaN are skipped (count
-    counts non-missing values). Without group_by the result is one record;
+    count/null_rate/min/max/mean/sum/std/var/median/quantile (quantile also
+    takes q, 0 to 1). Matches pandas: std and var are sample statistics.
+    Missing values and NaN are skipped (count counts non-missing values). Without group_by the result is one record;
     with group_by it is one record per group, holding the key fields and the
     metrics. Use this instead of describe when the statistic is the answer."""
     meta = registry.meta(params.handle)
